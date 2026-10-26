@@ -1,38 +1,949 @@
 import AppKit
+import CoreFoundation
+import Darwin
+import ImageIO
 import SwiftUI
+import UniformTypeIdentifiers
+
+struct ReductionSettings: Sendable {
+  let longEdge: Int
+  let jpegQuality: Int
+  var isValid: Bool { (1...100_000).contains(longEdge) && (1...100).contains(jpegQuality) }
+}
+
+struct ReductionProgress: Sendable {
+  let message: String
+  var fraction: Double? = nil
+}
+
+struct ReductionResult: Sendable {
+  let output: URL
+  let originalBytes: Int64
+  let outputBytes: Int64
+  let resized: Int
+  let unchanged: Int
+  let unsupported: Int
+}
+
+enum ReductionError: LocalizedError {
+  case message(String)
+  var errorDescription: String? {
+    switch self {
+    case .message(let message): return message
+    }
+  }
+}
+
+// アーカイブ処理は画面から独立させ、子プロセスと一時領域を処理単位で所有する。
+struct ArchiveTool: Sendable {
+  let executable: URL
+
+  static var bundled: ArchiveTool {
+    let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/7zz")
+    let development = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .appendingPathComponent(".build/sevenzip/7zz")
+    return ArchiveTool(
+      executable: FileManager.default.isExecutableFile(atPath: bundled.path) ? bundled : development
+    )
+  }
+
+  static func supports(_ url: URL) -> Bool {
+    ["zip", "7z", "rar", "tar"].contains(url.pathExtension.lowercased())
+  }
+
+  func run(
+    _ arguments: [String], in directory: URL? = nil, logDirectory: URL,
+    maximumBytes: Int64 = 1_048_576, output: URL? = nil, expectedBytes: Int64? = nil
+  ) throws -> String {
+    try Task.checkCancellation()
+    guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+      throw ReductionError.message("7-Zipを利用できません。アプリを再ビルドしてください。")
+    }
+    let log = logDirectory.appendingPathComponent(UUID().uuidString)
+    FileManager.default.createFile(atPath: log.path, contents: nil)
+    let handle = try FileHandle(forWritingTo: log)
+    let outputHandle: FileHandle?
+    if let output {
+      FileManager.default.createFile(atPath: output.path, contents: nil)
+      outputHandle = try FileHandle(forWritingTo: output)
+    } else {
+      outputHandle = nil
+    }
+    defer {
+      try? outputHandle?.close()
+      try? handle.close()
+      try? FileManager.default.removeItem(at: log)
+    }
+    let process = Process()
+    process.executableURL = executable
+    process.currentDirectoryURL = directory
+    // パスワード入力・上書き確認を待たず、空のパスワードで失敗させる。
+    let passwordArguments = arguments.first == "a" ? [] : ["-p"]
+    process.arguments =
+      Array(arguments.prefix(1)) + ["-bd", "-y", "-bsp0", "-sccUTF-8"] + passwordArguments
+      + arguments.dropFirst()
+    process.standardInput = FileHandle.nullDevice
+    process.standardOutput = outputHandle ?? handle
+    process.standardError = handle
+    var environment = ProcessInfo.processInfo.environment
+    environment["LC_ALL"] = "en_US.UTF-8"
+    process.environment = environment
+    try process.run()
+    do {
+      while process.isRunning {
+        try Task.checkCancellation()
+        let bytes = try FileManager.default.attributesOfItem(atPath: log.path)[.size] as? NSNumber
+        guard (bytes?.int64Value ?? 0) <= maximumBytes else {
+          throw ReductionError.message("アーカイブの一覧または処理ログが大きすぎます。")
+        }
+        if let output, let expectedBytes {
+          let written =
+            try FileManager.default.attributesOfItem(atPath: output.path)[.size] as? NSNumber
+          guard (written?.int64Value ?? 0) <= expectedBytes else {
+            throw ReductionError.message("展開データが一覧のサイズを超えました。")
+          }
+        }
+        Thread.sleep(forTimeInterval: 0.02)
+      }
+      process.waitUntilExit()
+      try Task.checkCancellation()
+      let bytes = try FileManager.default.attributesOfItem(atPath: log.path)[.size] as? NSNumber
+      guard (bytes?.int64Value ?? 0) <= maximumBytes else {
+        throw ReductionError.message("アーカイブの一覧または処理ログが大きすぎます。")
+      }
+      let text = String(decoding: try Data(contentsOf: log), as: UTF8.self)
+      guard process.terminationStatus == 0 else {
+        let lower = text.lowercased()
+        if lower.contains("password") || lower.contains("encrypted") {
+          throw ReductionError.message("暗号化アーカイブには対応していません。")
+        }
+        if lower.contains("volume") {
+          throw ReductionError.message("分割アーカイブには対応していません。")
+        }
+        throw ReductionError.message(
+          "7-Zipの処理に失敗しました。破損・空き容量・アクセス権を確認してください。\n" + String(text.suffix(1200)))
+      }
+      if let output, let expectedBytes {
+        let written =
+          try FileManager.default.attributesOfItem(atPath: output.path)[.size] as? NSNumber
+        guard written?.int64Value == expectedBytes else {
+          throw ReductionError.message("展開データのサイズが一致しません。")
+        }
+      }
+      return text
+    } catch {
+      if process.isRunning {
+        process.terminate()
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(300))
+        while process.isRunning && ContinuousClock.now < deadline {
+          Thread.sleep(forTimeInterval: 0.02)
+        }
+        if process.isRunning { _ = Darwin.kill(process.processIdentifier, SIGKILL) }
+      }
+      process.waitUntilExit()
+      throw error
+    }
+  }
+
+  func catalog(_ archive: URL, logs: URL) throws -> ArchiveCatalog {
+    let text = try run(
+      ["l", "-slt", "--", archive.path], logDirectory: logs, maximumBytes: 32 * 1024 * 1024)
+    return try ArchiveCatalog(text: text)
+  }
+
+  func extract(_ entry: ArchiveCatalog.Entry, from archive: URL, to output: URL, logs: URL) throws {
+    let selection = logs.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: selection) }
+    // 引数のUnicode正規化を避け、7-Zipが列挙した元の名前を直接指定する。
+    try Data(("\"" + entry.archivePath + "\"\n").utf8).write(to: selection)
+    _ = try run(
+      [
+        "x", "-so", "-spd", "-ssc", "-bso0", "-bse2", "-scsUTF-8", "-i@" + selection.path, "--",
+        archive.path,
+      ], logDirectory: logs, output: output, expectedBytes: entry.size)
+  }
+}
+
+struct ArchiveCatalog {
+  struct Entry {
+    let path: String
+    let archivePath: String
+    let size: Int64
+    let isDirectory: Bool
+  }
+  let entries: [Entry]
+  let usesJapaneseEncoding: Bool
+  var files: [Entry] { entries.filter { !$0.isDirectory } }
+
+  // 暗黙の親フォルダも含め、展開時に増減した項目を検出する。
+  var paths: [String: Bool] {
+    var result: [String: Bool] = [:]
+    for entry in entries {
+      result[entry.path] = entry.isDirectory
+      var parts = entry.path.split(separator: "/").map(String.init)
+      while parts.count > 1 {
+        parts.removeLast()
+        result[parts.joined(separator: "/")] = true
+      }
+    }
+    return result
+  }
+
+  init(text: String) throws {
+    guard let separator = text.range(of: "----------\n") else {
+      throw ReductionError.message("アーカイブの一覧を読み取れません。")
+    }
+    let header = String(text[..<separator.lowerBound])
+    guard
+      header.split(separator: "\n").contains(where: {
+        ["Type = zip", "Type = 7z", "Type = Rar", "Type = Rar5", "Type = tar"].contains(String($0))
+      })
+    else { throw ReductionError.message("ZIP・7z・RAR・TAR以外のアーカイブには対応していません。") }
+    if header.contains("Multivolume = +") || header.contains("Volume = +")
+      || header.range(of: #"Volumes = (?:[2-9]|[1-9][0-9]+)(?:\n|$)"#, options: .regularExpression)
+        != nil
+    {
+      throw ReductionError.message("分割アーカイブには対応していません。")
+    }
+    let isZIP = header.split(separator: "\n").contains("Type = zip")
+    var entries: [Entry] = []
+    var japanese = false
+    var explicitPaths = Set<String>()
+    var allPaths: [String: (path: String, directory: Bool)] = [:]
+    for record in text[separator.upperBound...].components(separatedBy: "\n\n") {
+      try Task.checkCancellation()
+      if record.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+      var fields: [String: String] = [:]
+      for line in record.split(separator: "\n") {
+        guard let split = line.range(of: " = ") else {
+          throw ReductionError.message("改行を含む名前など、一覧を正確に読み取れない項目があります。")
+        }
+        let key = String(line[..<split.lowerBound])
+        guard fields[key] == nil else { throw ReductionError.message("一覧の項目が重複しています。") }
+        fields[key] = String(line[split.upperBound...])
+      }
+      if fields["Encrypted"] == "+" { throw ReductionError.message("暗号化アーカイブには対応していません。") }
+      if fields["Split Before"] == "+" || fields["Split After"] == "+" {
+        throw ReductionError.message("分割アーカイブには対応していません。")
+      }
+      guard let archivePath = fields["Path"] else {
+        throw ReductionError.message("一覧のファイル名が見つかりません。")
+      }
+      var path = archivePath
+      let attributes = fields["Attributes"] ?? ""
+      let directory = fields["Folder"] == "+" || attributes.hasPrefix("D") || path.hasSuffix("/")
+      if !(fields["Symbolic Link"] ?? "").isEmpty || !(fields["Hard Link"] ?? "").isEmpty
+        || attributes.split(separator: " ").last?.hasPrefix("l") == true
+      {
+        throw ReductionError.message("リンクを含むアーカイブは、構造を維持できないため処理しません。")
+      }
+      if let mode = attributes.split(separator: " ").last, mode.count >= 10,
+        let kind = mode.first, "bcps".contains(kind)
+      {
+        throw ReductionError.message("特殊なファイルを含むアーカイブには対応していません。")
+      }
+      if isZIP {
+        let flags = (fields["Characteristics"] ?? "").split(separator: " ")
+        if !flags.contains("UTF8") && !flags.contains("up")
+          && path.unicodeScalars.contains(where: { (0xEF80...0xEFFF).contains($0.value) })
+        {
+          path = try Self.decodeJapanesePath(path)
+          japanese = true
+        }
+      }
+      while path.hasPrefix("./") { path.removeFirst(2) }
+      if directory && path.hasSuffix("/") { path.removeLast() }
+      if directory && (path == "." || path.isEmpty) { continue }
+      guard Self.isSafe(path), explicitPaths.insert(path).inserted else {
+        throw ReductionError.message("安全に保持できない名前、または重複した名前があります：\(path)")
+      }
+      guard let size = fields["Size"].flatMap(Int64.init), size >= 0 else {
+        throw ReductionError.message("ファイルの展開サイズを読み取れません：\(path)")
+      }
+      let parts = path.split(separator: "/").map(String.init)
+      for count in 1...parts.count {
+        let prefix = parts.prefix(count).joined(separator: "/")
+        let isDirectory = count < parts.count || directory
+        let key = prefix.folding(
+          options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+        if let previous = allPaths[key],
+          previous.path != prefix || previous.directory != isDirectory
+        {
+          throw ReductionError.message("大文字小文字などの名前の衝突があり、構造を保持できません：\(path)")
+        }
+        allPaths[key] = (prefix, isDirectory)
+      }
+      entries.append(
+        Entry(path: path, archivePath: archivePath, size: size, isDirectory: directory))
+    }
+    self.entries = entries
+    self.usesJapaneseEncoding = japanese
+  }
+
+  static func isSafe(_ path: String) -> Bool {
+    !path.isEmpty && !path.hasPrefix("/") && !path.contains("\\")
+      && !path.contains(where: { $0.isNewline || $0 == "\0" || $0 == ":" })
+      && path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
+        !$0.isEmpty && $0 != "." && $0 != ".."
+      }
+  }
+
+  private static func decodeJapanesePath(_ path: String) throws -> String {
+    var bytes = Data()
+    for scalar in path.unicodeScalars {
+      if (0xEF80...0xEFFF).contains(scalar.value) {
+        bytes.append(UInt8(scalar.value - 0xEF00))
+      } else {
+        bytes.append(contentsOf: String(scalar).utf8)
+      }
+    }
+    let encoding = String.Encoding(
+      rawValue: CFStringConvertEncodingToNSStringEncoding(
+        CFStringEncoding(CFStringEncodings.dosJapanese.rawValue)))
+    guard
+      let decoded = String(data: bytes, encoding: .utf8) ?? String(data: bytes, encoding: encoding)
+    else {
+      throw ReductionError.message("ZIP内のファイル名の文字コードを判別できません。")
+    }
+    return decoded
+  }
+
+  func verifyExtraction(at root: URL) throws {
+    var actual: [String: Bool] = [:]
+    let expectedFiles = Dictionary(uniqueKeysWithValues: files.map { ($0.path, $0.size) })
+    func visit(_ directory: URL, prefix: String) throws {
+      for name in try Self.childNames(directory) {
+        try Task.checkCancellation()
+        let url = directory.appendingPathComponent(name)
+        let values = try url.resourceValues(forKeys: [
+          .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
+        ])
+        guard values.isSymbolicLink != true,
+          values.isDirectory == true || values.isRegularFile == true
+        else {
+          throw ReductionError.message("展開結果にリンクまたは特殊なファイルが含まれています。")
+        }
+        let relative = prefix + name
+        guard actual[relative] == nil else { throw ReductionError.message("展開後に名前が衝突しました。") }
+        actual[relative] = values.isDirectory == true
+        if values.isRegularFile == true, expectedFiles[relative] != values.fileSize.map(Int64.init)
+        {
+          throw ReductionError.message("展開後のファイル名またはサイズが一致しません：\(relative)")
+        }
+        if values.isDirectory == true { try visit(url, prefix: relative + "/") }
+      }
+    }
+    try visit(root, prefix: "")
+    guard actual == paths else {
+      let missing = paths.keys.filter { actual[$0] != paths[$0] }.sorted().prefix(5)
+      let extra = actual.keys.filter { paths[$0] != actual[$0] }.sorted().prefix(5)
+      throw ReductionError.message(
+        "展開後のファイル名・フォルダ構造が一致しません。\n不足：\(Array(missing))\n追加：\(Array(extra))")
+    }
+  }
+
+  private static func childNames(_ directory: URL) throws -> [String] {
+    // Foundationの列挙は._ファイルを隠すため、全項目をPOSIXで列挙する。
+    guard let stream = opendir(directory.path) else {
+      throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+    defer { closedir(stream) }
+    var names: [String] = []
+    while true {
+      errno = 0
+      guard let entry = readdir(stream) else {
+        if errno != 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        return names
+      }
+      let name = withUnsafePointer(to: &entry.pointee.d_name) {
+        $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) {
+          String(validatingCString: $0)
+        }
+      }
+      guard let name else { throw ReductionError.message("展開後のファイル名の文字コードを読み取れません。") }
+      if name != "." && name != ".." { names.append(name) }
+    }
+  }
+}
+
+enum ImageReducer {
+  enum Outcome { case resized, unchanged, unsupported, notImage }
+
+  static func reduce(_ url: URL, settings: ReductionSettings, temporaryDirectory: URL) throws
+    -> Outcome
+  {
+    try Task.checkCancellation()
+    let knownExtensions: Set<String> = [
+      "jpg", "jpeg", "png", "gif", "heic", "heif", "tif", "tiff", "bmp", "webp", "avif", "ico",
+      "icns",
+    ]
+    guard
+      knownExtensions.contains(url.pathExtension.lowercased())
+        || UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
+    else { return .notImage }
+    guard
+      let source = CGImageSourceCreateWithURL(
+        url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+      let type = CGImageSourceGetType(source)
+    else {
+      if let inferredType = UTType(filenameExtension: url.pathExtension),
+        !(CGImageSourceCopyTypeIdentifiers() as! [String]).contains(inferredType.identifier)
+      {
+        return .unsupported
+      }
+      throw ReductionError.message("画像を読み取れません：\(url.lastPathComponent)")
+    }
+    let imageCount = CGImageSourceGetCount(source)
+    guard imageCount > 0 else {
+      throw ReductionError.message("画像を読み取れません：\(url.lastPathComponent)")
+    }
+    guard imageCount == 1 else { return .unsupported }
+    guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+      let width = properties[kCGImagePropertyPixelWidth] as? Int,
+      let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0
+    else {
+      throw ReductionError.message("画像の寸法を読み取れません：\(url.lastPathComponent)")
+    }
+    guard max(width, height) > settings.longEdge else { return .unchanged }
+    let writableTypes = CGImageDestinationCopyTypeIdentifiers() as! [String]
+    guard writableTypes.contains(type as String) else { return .unsupported }
+    guard
+      let image = CGImageSourceCreateThumbnailAtIndex(
+        source, 0,
+        [
+          kCGImageSourceCreateThumbnailFromImageAlways: true,
+          kCGImageSourceCreateThumbnailWithTransform: true,
+          kCGImageSourceThumbnailMaxPixelSize: settings.longEdge,
+          kCGImageSourceShouldCacheImmediately: true,
+        ] as CFDictionary), max(image.width, image.height) <= settings.longEdge
+    else {
+      throw ReductionError.message("画像を縮小できません：\(url.lastPathComponent)")
+    }
+    try Task.checkCancellation()
+    let temporary = temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    guard let destination = CGImageDestinationCreateWithURL(temporary as CFURL, type, 1, nil) else {
+      throw ReductionError.message("元の画像形式で保存できません：\(url.lastPathComponent)")
+    }
+    // 色情報などを引き継ぎ、向きと寸法は実際に保存する画素に合わせる。
+    var outputProperties = properties
+    outputProperties[kCGImagePropertyOrientation] = 1
+    outputProperties[kCGImagePropertyPixelWidth] = image.width
+    outputProperties[kCGImagePropertyPixelHeight] = image.height
+    outputProperties[kCGImageDestinationEmbedThumbnail] = false
+    var exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+    exif[kCGImagePropertyExifPixelXDimension] = image.width
+    exif[kCGImagePropertyExifPixelYDimension] = image.height
+    outputProperties[kCGImagePropertyExifDictionary] = exif
+    var tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+    tiff[kCGImagePropertyTIFFOrientation] = 1
+    outputProperties[kCGImagePropertyTIFFDictionary] = tiff
+    if type as String == UTType.jpeg.identifier {
+      outputProperties[kCGImageDestinationLossyCompressionQuality] =
+        Double(settings.jpegQuality) / 100
+    }
+    CGImageDestinationAddImage(destination, image, outputProperties as CFDictionary)
+    guard CGImageDestinationFinalize(destination),
+      let saved = CGImageSourceCreateWithURL(temporary as CFURL, nil),
+      CGImageSourceGetType(saved) == type,
+      let savedProperties = CGImageSourceCopyPropertiesAtIndex(saved, 0, nil) as? [CFString: Any],
+      savedProperties[kCGImagePropertyPixelWidth] as? Int == image.width,
+      savedProperties[kCGImagePropertyPixelHeight] as? Int == image.height
+    else {
+      throw ReductionError.message("縮小画像の保存に失敗しました：\(url.lastPathComponent)")
+    }
+    try Task.checkCancellation()
+    let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+    // 一時展開した画像だけを置き換え、入力アーカイブは変更しない。
+    guard Darwin.rename(temporary.path, url.path) == 0 else {
+      throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+    if let date = attributes[.modificationDate] {
+      try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+    }
+    return .resized
+  }
+}
+
+struct ArchiveReducer: Sendable {
+  var tool = ArchiveTool.bundled
+
+  func reduce(
+    _ input: URL, settings: ReductionSettings, progress: @Sendable (ReductionProgress) -> Void
+  ) throws -> ReductionResult {
+    guard settings.isValid else {
+      throw ReductionError.message("長辺は1〜100000px、JPEG品質は1〜100で指定してください。")
+    }
+    guard ArchiveTool.supports(input) else {
+      throw ReductionError.message("ZIP・7z・RAR・TARを指定してください。")
+    }
+    let manager = FileManager.default
+    let source = input.standardizedFileURL.resolvingSymlinksInPath()
+    let values = try source.resourceValues(forKeys: [.isRegularFileKey])
+    guard values.isRegularFile == true else {
+      throw ReductionError.message("通常のアーカイブファイルを指定してください。")
+    }
+    let original = try manager.attributesOfItem(atPath: source.path)
+    let comparesFileNumbers =
+      (try? source.resourceValues(forKeys: [.volumeSupportsPersistentIDsKey])
+        .volumeSupportsPersistentIDs) == true
+    let workspace = manager.temporaryDirectory.appendingPathComponent(
+      "ImageArchiveReducer-" + UUID().uuidString)
+    try manager.createDirectory(
+      at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? manager.removeItem(at: workspace) }
+    let staging = workspace.appendingPathComponent("files", isDirectory: true)
+    try manager.createDirectory(at: staging, withIntermediateDirectories: false)
+    // 保存先と同じボリュームでZIPを作り、完成後だけ既存項目を上書きせず移動する。
+    let outputDirectory = source.deletingLastPathComponent().appendingPathComponent(
+      ".ImageArchiveReducer-" + UUID().uuidString, isDirectory: true)
+    try manager.createDirectory(
+      at: outputDirectory, withIntermediateDirectories: false,
+      attributes: [.posixPermissions: 0o700])
+    defer { try? manager.removeItem(at: outputDirectory) }
+    let archive = outputDirectory.appendingPathComponent("result.zip")
+    progress(ReductionProgress(message: "アーカイブを確認中"))
+    let catalog = try tool.catalog(source, logs: workspace)
+    progress(ReductionProgress(message: "アーカイブを展開中"))
+    if catalog.usesJapaneseEncoding {
+      // 文字コードが混在するZIPは、個別に展開して名前を保持する。
+      for (path, directory) in catalog.paths where directory {
+        try manager.createDirectory(
+          at: staging.appendingPathComponent(path), withIntermediateDirectories: true)
+      }
+      for entry in catalog.files {
+        try tool.extract(
+          entry, from: source, to: staging.appendingPathComponent(entry.path), logs: workspace)
+      }
+    } else {
+      _ = try tool.run(
+        ["x", "-bso0", "-bse2", "-o" + staging.path, "--", source.path], logDirectory: workspace)
+      // 7-Zipがメタデータとして扱って実ファイルを作らないAppleDoubleも残す。
+      for entry in catalog.files
+      where !manager.fileExists(atPath: staging.appendingPathComponent(entry.path).path) {
+        let output = staging.appendingPathComponent(entry.path)
+        try manager.createDirectory(
+          at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try tool.extract(entry, from: source, to: output, logs: workspace)
+      }
+    }
+    try catalog.verifyExtraction(at: staging)
+    var resized = 0
+    var unchanged = 0
+    var unsupported = 0
+    let files = catalog.files
+    for (index, entry) in files.enumerated() {
+      try Task.checkCancellation()
+      progress(
+        ReductionProgress(
+          message: "画像を確認・縮小中 \(index + 1)/\(files.count)：\(entry.path)",
+          fraction: Double(index) / Double(max(files.count, 1))))
+      let outcome = try autoreleasepool {
+        try ImageReducer.reduce(
+          staging.appendingPathComponent(entry.path), settings: settings,
+          temporaryDirectory: workspace)
+      }
+      switch outcome {
+      case .resized: resized += 1
+      case .unchanged: unchanged += 1
+      case .unsupported: unsupported += 1
+      case .notImage: break
+      }
+    }
+    progress(ReductionProgress(message: "ZIPを作成中"))
+    _ = try tool.run(
+      ["a", "-tzip", "-mx=5", "-mcu=on", "-sse", "-bso0", "-bse2", "--", archive.path, "."],
+      in: staging, logDirectory: workspace)
+    progress(ReductionProgress(message: "ZIPの内容を検証中"))
+    let outputCatalog = try tool.catalog(archive, logs: workspace)
+    guard outputCatalog.paths == catalog.paths else {
+      throw ReductionError.message("ZIP作成後のファイル名・フォルダ構造が一致しません。保存を中止しました。")
+    }
+    for entry in outputCatalog.files {
+      let bytes =
+        try manager.attributesOfItem(atPath: staging.appendingPathComponent(entry.path).path)[.size]
+        as? NSNumber
+      guard bytes?.int64Value == entry.size else {
+        throw ReductionError.message("ZIP内のファイルサイズが一致しません。")
+      }
+    }
+    _ = try tool.run(["t", "-bso0", "-bse2", "--", archive.path], logDirectory: workspace)
+    let current = try manager.attributesOfItem(atPath: source.path)
+    guard (current[.size] as? NSNumber) == (original[.size] as? NSNumber),
+      (current[.modificationDate] as? Date) == (original[.modificationDate] as? Date),
+      !comparesFileNumbers
+        || (current[.systemFileNumber] as? NSNumber) == (original[.systemFileNumber] as? NSNumber)
+    else {
+      throw ReductionError.message("処理中に元のアーカイブが変更されたため、保存を中止しました。")
+    }
+    let outputBytes =
+      (try manager.attributesOfItem(atPath: archive.path)[.size] as? NSNumber)?.int64Value ?? 0
+    try Task.checkCancellation()
+    let output = try Self.publish(archive, beside: source, longEdge: settings.longEdge)
+    return ReductionResult(
+      output: output, originalBytes: (original[.size] as? NSNumber)?.int64Value ?? 0,
+      outputBytes: outputBytes, resized: resized, unchanged: unchanged, unsupported: unsupported)
+  }
+
+  static func publish(_ archive: URL, beside source: URL, longEdge: Int) throws -> URL {
+    let base = source.deletingPathExtension().lastPathComponent + "_\(longEdge)px"
+    for index in 1...100_000 {
+      try Task.checkCancellation()
+      let name = base + (index == 1 ? "" : "_\(index)") + ".zip"
+      let output = source.deletingLastPathComponent().appendingPathComponent(name)
+      do {
+        // RENAME_EXCLに未対応のSMBでも使える、上書きを拒否する標準APIを使う。
+        try FileManager.default.moveItem(at: archive, to: output)
+        return output
+      } catch {
+        let nsError = error as NSError
+        guard
+          (nsError.domain == NSCocoaErrorDomain
+            && nsError.code == CocoaError.fileWriteFileExists.rawValue)
+            || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(EEXIST))
+        else { throw error }
+      }
+    }
+    throw ReductionError.message("保存名の連番が上限に達しました。")
+  }
+}
+
+enum JobState {
+  case queued, running, cancelling, completed, failed, cancelled
+  var isActive: Bool { self == .queued || self == .running || self == .cancelling }
+}
+
+struct ReductionJob: Identifiable {
+  let id = UUID()
+  let input: URL
+  let settings: ReductionSettings
+  var state = JobState.queued
+  var progress = ReductionProgress(message: "待機中")
+  var result: ReductionResult?
+  var error: String?
+}
+
+@MainActor
+final class ReducerModel: ObservableObject {
+  @Published var longEdgeText: String {
+    didSet {
+      if let value = Int(longEdgeText), (1...100_000).contains(value) {
+        defaults.set(value, forKey: "longEdge")
+      }
+    }
+  }
+  @Published var qualityText: String {
+    didSet {
+      if let value = Int(qualityText), (1...100).contains(value) {
+        defaults.set(value, forKey: "jpegQuality")
+      }
+    }
+  }
+  @Published var jobs: [ReductionJob] = []
+  @Published var notice: String?
+  private let defaults: UserDefaults
+  private var runner: Task<Void, Never>?
+  private var worker: Task<ReductionResult, Error>?
+
+  init(defaults: UserDefaults = .standard) {
+    self.defaults = defaults
+    let edge = defaults.integer(forKey: "longEdge")
+    let quality = defaults.integer(forKey: "jpegQuality")
+    longEdgeText = String((1...100_000).contains(edge) ? edge : 2000)
+    qualityText = String((1...100).contains(quality) ? quality : 85)
+  }
+
+  var settings: ReductionSettings? {
+    guard let edge = Int(longEdgeText), let quality = Int(qualityText) else { return nil }
+    let settings = ReductionSettings(longEdge: edge, jpegQuality: quality)
+    return settings.isValid ? settings : nil
+  }
+  var hasActiveJobs: Bool { jobs.contains { $0.state.isActive } }
+  var qualitySlider: Double {
+    get { Double(min(100, max(1, Int(qualityText) ?? 85))) }
+    set { qualityText = String(Int(newValue.rounded())) }
+  }
+
+  func enqueue(_ urls: [URL], using requestedSettings: ReductionSettings? = nil) {
+    guard let settings = requestedSettings ?? settings else {
+      notice = "長辺は1〜100000px、JPEG品質は1〜100の整数で指定してください。"
+      return
+    }
+    var rejected: [String] = []
+    for url in urls {
+      let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+      guard url.isFileURL, ArchiveTool.supports(resolved),
+        (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+      else {
+        rejected.append(url.lastPathComponent)
+        continue
+      }
+      guard !jobs.contains(where: { $0.input == resolved && $0.state.isActive }) else { continue }
+      jobs.append(ReductionJob(input: resolved, settings: settings))
+    }
+    notice =
+      rejected.isEmpty
+      ? nil : "追加できません（ZIP・7z・RAR・TARの通常ファイルが対象）：" + rejected.joined(separator: "、")
+    if runner == nil { runner = Task { await runQueue() } }
+  }
+
+  func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
+    guard let dropSettings = settings else {
+      notice = "長辺とJPEG品質に有効な整数を入力してください。"
+      return false
+    }
+    let providers = providers.filter {
+      $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+    }
+    guard !providers.isEmpty else { return false }
+    Task {
+      var urls: [URL] = []
+      for provider in providers {
+        let data: Data? = await withCheckedContinuation { continuation in
+          provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+            continuation.resume(returning: data)
+          }
+        }
+        if let data, let url = URL(dataRepresentation: data, relativeTo: nil) { urls.append(url) }
+      }
+      if urls.isEmpty {
+        notice = "ドロップされたファイルの場所を取得できませんでした。"
+      } else {
+        enqueue(urls, using: dropSettings)
+      }
+    }
+    return true
+  }
+
+  func chooseArchives() {
+    let panel = NSOpenPanel()
+    panel.allowsMultipleSelection = true
+    panel.canChooseDirectories = false
+    panel.allowedContentTypes = ["zip", "7z", "rar", "tar"].compactMap {
+      UTType(filenameExtension: $0)
+    }
+    panel.message = "縮小するアーカイブを選択してください。"
+    if panel.runModal() == .OK { enqueue(panel.urls) }
+  }
+
+  func cancel(_ id: UUID) {
+    guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
+    switch jobs[index].state {
+    case .queued:
+      jobs[index].state = .cancelled
+      jobs[index].progress = ReductionProgress(message: "キャンセル済み")
+    case .running:
+      jobs[index].state = .cancelling
+      jobs[index].progress = ReductionProgress(message: "キャンセル中")
+      worker?.cancel()
+    default: break
+    }
+  }
+
+  func cancelAll() {
+    for id in jobs.filter({ $0.state.isActive }).map(\.id) { cancel(id) }
+  }
+
+  func stop() async {
+    cancelAll()
+    await runner?.value
+  }
+
+  private func runQueue() async {
+    while let index = jobs.firstIndex(where: { $0.state == .queued }) {
+      let job = jobs[index]
+      jobs[index].state = .running
+      let task = Task.detached(priority: .userInitiated) {
+        try ArchiveReducer().reduce(job.input, settings: job.settings) { progress in
+          Task { @MainActor in
+            guard let index = self.jobs.firstIndex(where: { $0.id == job.id }),
+              self.jobs[index].state == .running
+            else { return }
+            self.jobs[index].progress = progress
+          }
+        }
+      }
+      worker = task
+      do {
+        let result = try await task.value
+        if let index = jobs.firstIndex(where: { $0.id == job.id }) {
+          jobs[index].state = .completed
+          jobs[index].result = result
+          jobs[index].progress = ReductionProgress(message: "完了", fraction: 1)
+        }
+      } catch {
+        if let index = jobs.firstIndex(where: { $0.id == job.id }) {
+          let cancelled = error is CancellationError
+          jobs[index].state = cancelled ? .cancelled : .failed
+          jobs[index].error = cancelled ? nil : error.localizedDescription
+          jobs[index].progress = ReductionProgress(message: cancelled ? "キャンセル済み" : "失敗")
+        }
+      }
+      worker = nil
+    }
+    runner = nil
+  }
+}
 
 struct ContentView: View {
-    var body: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "archivebox")
-                .font(.system(size: 48))
-                .foregroundStyle(.secondary)
+  @ObservedObject var model: ReducerModel
+  @State private var dropTargeted = false
 
-            Text("画像アーカイブ容量削減")
-                .font(.title)
-
-            Text("プロジェクトの初期構成です。容量削減機能は未実装です。")
-                .foregroundStyle(.secondary)
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      HStack {
+        Image(systemName: "archivebox").font(.largeTitle).foregroundStyle(.tint)
+        VStack(alignment: .leading, spacing: 4) {
+          Text("画像アーカイブ容量削減").font(.title2.bold())
+          Text("元ファイルを残して、同じ場所に縮小版のZIPを保存します。")
+            .foregroundStyle(.secondary)
         }
-        .padding(32)
-        .frame(minWidth: 620, minHeight: 420)
+      }
+      GroupBox {
+        VStack(alignment: .leading, spacing: 12) {
+          HStack {
+            Text("長辺の上限")
+            TextField("2000", text: $model.longEdgeText)
+              .textFieldStyle(.roundedBorder).frame(width: 90)
+              .accessibilityLabel("長辺の上限ピクセル")
+            Text("px")
+            Spacer()
+            Text("出力：ZIP").foregroundStyle(.secondary)
+          }
+          HStack {
+            Text("JPEG品質")
+            Slider(value: $model.qualitySlider, in: 1...100, step: 1).accessibilityLabel("JPEG品質")
+            TextField("85", text: $model.qualityText)
+              .textFieldStyle(.roundedBorder).frame(width: 48)
+              .accessibilityLabel("JPEG品質の数値")
+            Text("/ 100").foregroundStyle(.secondary)
+          }
+          HStack {
+            Text("プリセット")
+            Button("容量優先 70") { model.qualityText = "70" }
+            Button("標準 85") { model.qualityText = "85" }
+            Button("画質優先 95") { model.qualityText = "95" }
+          }
+          Text("品質は縮小するJPEGにのみ適用します。上限以下の画像は再保存しません。")
+            .font(.caption).foregroundStyle(.secondary)
+          if model.settings == nil {
+            Text("長辺：1〜100000px ／ JPEG品質：1〜100（整数）")
+              .font(.caption).foregroundStyle(.red)
+          }
+        }.padding(8)
+      }
+      VStack(spacing: 8) {
+        Image(systemName: "square.and.arrow.down").font(.title)
+        Text("アーカイブをここにドロップ").font(.headline)
+        Text("ZIP・7z・RAR・TAR ／ 複数ファイル対応").font(.caption).foregroundStyle(.secondary)
+        Button("ファイルを選択…") { model.chooseArchives() }.disabled(model.settings == nil)
+      }
+      .frame(maxWidth: .infinity).padding(18)
+      .background(dropTargeted ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.05))
+      .overlay(
+        RoundedRectangle(cornerRadius: 10).strokeBorder(
+          dropTargeted ? Color.accentColor : Color.secondary.opacity(0.4),
+          style: StrokeStyle(lineWidth: 2, dash: [6])))
+      Text("画像形式・内部の名前・フォルダ構造を維持します。アニメーション・複数ページ・処理非対応の画像は、そのまま収録します。")
+        .font(.caption).foregroundStyle(.secondary)
+      if let notice = model.notice {
+        Text(notice).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+      }
+      HStack {
+        Text("処理一覧（\(model.jobs.count)件）").font(.headline)
+        Spacer()
+        if model.hasActiveJobs { Button("すべてキャンセル") { model.cancelAll() } }
+        Button("完了分をクリア") { model.jobs.removeAll { !$0.state.isActive } }
+          .disabled(!model.jobs.contains { !$0.state.isActive })
+      }
+      ScrollView {
+        LazyVStack(spacing: 10) {
+          ForEach(model.jobs) { job in JobView(job: job, cancel: { model.cancel(job.id) }) }
+          if model.jobs.isEmpty {
+            Text("追加すると自動で開始します。設定は追加した時点の値を使用します。")
+              .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(24)
+          }
+        }
+      }
     }
+    .padding(24).frame(minWidth: 660, minHeight: 650)
+    .onDrop(of: [UTType.fileURL.identifier], isTargeted: $dropTargeted, perform: model.acceptDrop)
+  }
+}
+
+struct JobView: View {
+  let job: ReductionJob
+  let cancel: () -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Text(job.input.lastPathComponent).font(.headline).lineLimit(1).truncationMode(.middle)
+        Spacer()
+        if job.state == .queued || job.state == .running { Button("キャンセル", action: cancel) }
+      }
+      Text("長辺 \(job.settings.longEdge)px ／ JPEG品質 \(job.settings.jpegQuality)")
+        .font(.caption).foregroundStyle(.secondary)
+      Text(job.progress.message).font(.callout).lineLimit(2)
+      if job.state == .running {
+        if let fraction = job.progress.fraction {
+          ProgressView(value: fraction)
+        } else {
+          ProgressView().controlSize(.small)
+        }
+      }
+      if let error = job.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+      if let result = job.result {
+        Text(sizeDescription(result)).font(.callout)
+        Text("縮小 \(result.resized)枚 ／ 上限以下 \(result.unchanged)枚 ／ 対象外のため維持 \(result.unsupported)枚")
+          .font(.caption).foregroundStyle(.secondary)
+        HStack {
+          Text(result.output.lastPathComponent).lineLimit(1).truncationMode(.middle).textSelection(
+            .enabled)
+          Spacer()
+          Button("Finderで表示") { NSWorkspace.shared.activateFileViewerSelecting([result.output]) }
+        }
+      }
+    }
+    .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+    .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+  }
+
+  private func sizeDescription(_ result: ReductionResult) -> String {
+    let before = ByteCountFormatter.string(fromByteCount: result.originalBytes, countStyle: .file)
+    let after = ByteCountFormatter.string(fromByteCount: result.outputBytes, countStyle: .file)
+    guard result.originalBytes > 0 else { return "\(before) → \(after)" }
+    let change = (1 - Double(result.outputBytes) / Double(result.originalBytes)) * 100
+    let label = change >= 0 ? "削減" : "増加"
+    return "\(before) → \(after)（\(String(format: "%.1f", abs(change)))%\(label)）"
+  }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+  weak var model: ReducerModel?
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    guard let model, model.hasActiveJobs else { return .terminateNow }
+    Task {
+      await model.stop()
+      sender.reply(toApplicationShouldTerminate: true)
     }
+    return .terminateLater
+  }
 }
 
-@main
-struct ImageArchiveReducerApp: App {
+#if !REDUCER_TESTING
+  @main
+  struct ImageArchiveReducerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-
+    @StateObject private var model = ReducerModel()
     var body: some Scene {
-        WindowGroup("画像アーカイブ容量削減") {
-            ContentView()
-        }
+      WindowGroup("画像アーカイブ容量削減") {
+        ContentView(model: model).onAppear { appDelegate.model = model }
+      }
+      .defaultSize(width: 760, height: 780)
+      .commands { CommandGroup(replacing: .newItem) {} }
     }
-}
+  }
+#endif

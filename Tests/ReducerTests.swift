@@ -1,0 +1,634 @@
+import AppKit
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+
+struct TestFailure: Error, CustomStringConvertible {
+  let description: String
+}
+
+func expect(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
+  if try !condition() { throw TestFailure(description: message) }
+}
+
+// テストでは実際の環境設定ファイルへ書き込まない。
+final class MemoryDefaults: UserDefaults, @unchecked Sendable {
+  private var values: [String: Int] = [:]
+  override func integer(forKey defaultName: String) -> Int { values[defaultName] ?? 0 }
+  override func set(_ value: Int, forKey defaultName: String) { values[defaultName] = value }
+}
+
+@main
+struct ReducerTests {
+  static let manager = FileManager.default
+  static let tool = ArchiveTool.bundled
+  static let settings = ReductionSettings(longEdge: 200, jpegQuality: 85)
+
+  static func root() throws -> URL {
+    let url = manager.temporaryDirectory.appendingPathComponent("ReducerTests-" + UUID().uuidString)
+    try manager.createDirectory(at: url, withIntermediateDirectories: false)
+    return url
+  }
+
+  static func image(
+    _ url: URL, width: Int, height: Int, type: UTType, count: Int = 1, orientation: Int = 1
+  ) throws {
+    let context = CGContext(
+      data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    // 細かな色の変化を入れて、品質設定による再エンコードの差を検出する。
+    for y in 0..<height {
+      for x in stride(from: 0, to: width, by: 5) {
+        context.setFillColor(
+          CGColor(
+            red: CGFloat((x * 37 + y * 7) % 255) / 255,
+            green: CGFloat((x * 11 + y * 23) % 255) / 255,
+            blue: CGFloat((x * 19 + y * 3) % 255) / 255, alpha: 0.75))
+        context.fill(CGRect(x: x, y: y, width: 5, height: 1))
+      }
+    }
+    let pixels = context.makeImage()!
+    let destination = CGImageDestinationCreateWithURL(
+      url as CFURL, type.identifier as CFString, count, nil)!
+    for _ in 0..<count {
+      CGImageDestinationAddImage(
+        destination, pixels,
+        [
+          kCGImagePropertyOrientation: orientation,
+          kCGImageDestinationLossyCompressionQuality: 1.0,
+        ] as CFDictionary)
+    }
+    try expect(CGImageDestinationFinalize(destination), "画像フィクスチャの作成に失敗")
+  }
+
+  static func properties(_ url: URL) throws -> (String, Int, Int, Int) {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+      let type = CGImageSourceGetType(source),
+      let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+      let width = p[kCGImagePropertyPixelWidth] as? Int,
+      let height = p[kCGImagePropertyPixelHeight] as? Int
+    else {
+      throw TestFailure(description: "画像の検証に失敗：\(url.path)")
+    }
+    return (type as String, width, height, p[kCGImagePropertyOrientation] as? Int ?? 1)
+  }
+
+  static func archive(_ folder: URL, at output: URL, type: String, logs: URL, extra: [String] = [])
+    throws
+  {
+    _ = try tool.run(
+      ["a", "-t" + type] + extra + ["--", output.path, "."], in: folder, logDirectory: logs)
+  }
+
+  // 生の名前・文字コード・Unicode拡張名を指定して、実アーカイブを検証する。
+  static func rawZIP(_ url: URL, entries: [(name: Data, flags: UInt16, unicode: String?)]) throws {
+    func append<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+      var little = value.littleEndian
+      withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+    }
+    func crc(_ data: Data) -> UInt32 {
+      var value: UInt32 = 0xFFFF_FFFF
+      for byte in data {
+        value ^= UInt32(byte)
+        for _ in 0..<8 { value = (value >> 1) ^ (value & 1 == 0 ? 0 : 0xEDB8_8320) }
+      }
+      return value ^ 0xFFFF_FFFF
+    }
+    var body = Data()
+    var central = Data()
+    for entry in entries {
+      let directory = entry.name.last == 47
+      let payload = directory ? Data() : Data("保持するデータ".utf8)
+      var extra = Data()
+      if let unicode = entry.unicode {
+        append(UInt16(0x7075), to: &extra)
+        append(UInt16(5 + unicode.utf8.count), to: &extra)
+        extra.append(1)
+        append(crc(entry.name), to: &extra)
+        extra.append(contentsOf: unicode.utf8)
+      }
+      let offset = UInt32(body.count)
+      append(UInt32(0x0403_4B50), to: &body)
+      append(UInt16(20), to: &body)
+      append(entry.flags, to: &body)
+      body.append(Data(repeating: 0, count: 6))
+      append(crc(payload), to: &body)
+      append(UInt32(payload.count), to: &body)
+      append(UInt32(payload.count), to: &body)
+      append(UInt16(entry.name.count), to: &body)
+      append(UInt16(extra.count), to: &body)
+      body.append(entry.name)
+      body.append(extra)
+      body.append(payload)
+      append(UInt32(0x0201_4B50), to: &central)
+      append(UInt16(20), to: &central)
+      append(UInt16(20), to: &central)
+      append(entry.flags, to: &central)
+      central.append(Data(repeating: 0, count: 6))
+      append(crc(payload), to: &central)
+      append(UInt32(payload.count), to: &central)
+      append(UInt32(payload.count), to: &central)
+      append(UInt16(entry.name.count), to: &central)
+      append(UInt16(extra.count), to: &central)
+      central.append(Data(repeating: 0, count: 6))
+      append(UInt32(directory ? 0x10 : 0), to: &central)
+      append(offset, to: &central)
+      central.append(entry.name)
+      central.append(extra)
+    }
+    var end = Data()
+    append(UInt32(0x0605_4B50), to: &end)
+    end.append(Data(repeating: 0, count: 4))
+    append(UInt16(entries.count), to: &end)
+    append(UInt16(entries.count), to: &end)
+    append(UInt32(central.count), to: &end)
+    append(UInt32(body.count), to: &end)
+    append(UInt16(0), to: &end)
+    try (body + central + end).write(to: url)
+  }
+
+  static func testLegacyNames() throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let encoding = String.Encoding(
+      rawValue: CFStringConvertEncodingToNSStringEncoding(
+        CFStringEncoding(CFStringEncodings.dosJapanese.rawValue)))
+    let names = [
+      "不安の種/表紙①.txt", "フラグなし.txt", "UTF8画像.txt", "外字\u{EF95}s.txt", "引用符\" [1].txt",
+      "\u{FEFF}先頭BOM.txt", " 空白 .txt ",
+    ]
+    let input = root.appendingPathComponent("文字コード.zip")
+    try rawZIP(
+      input,
+      entries: [
+        ("不安の種/表紙①.txt".data(using: encoding)!, 0, nil),
+        (Data("フラグなし.txt".utf8), 0, nil),
+        (Data("UTF8画像.txt".utf8), 0x800, nil),
+        (Data("original.txt".utf8), 0, "外字\u{EF95}s.txt"),
+        (Data(names[4].utf8), 0x800, nil),
+        (Data(names[5].utf8), 0x800, nil),
+        (Data(names[6].utf8), 0x800, nil),
+      ])
+    let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
+    let catalog = try tool.catalog(result.output, logs: root)
+    try expect(Set(catalog.files.map(\.path)) == Set(names), "混在する文字コードの名前が変化した")
+    let output = root.appendingPathComponent("output")
+    _ = try tool.run(["x", "-o" + output.path, "--", result.output.path], logDirectory: root)
+    for name in names {
+      try expect(
+        try Data(contentsOf: output.appendingPathComponent(name)) == Data("保持するデータ".utf8),
+        "名前を保持した展開に失敗：\(name)")
+    }
+  }
+
+  static func testRoundTrip() throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let folder = root.appendingPathComponent("input")
+    let nested = folder.appendingPathComponent("作品/ページ")
+    try manager.createDirectory(at: nested, withIntermediateDirectories: true)
+    try manager.createDirectory(
+      at: folder.appendingPathComponent("空フォルダ"), withIntermediateDirectories: false)
+    try image(nested.appendingPathComponent("縦.jpg"), width: 300, height: 450, type: .jpeg)
+    try image(nested.appendingPathComponent("透過.png"), width: 400, height: 200, type: .png)
+    try image(
+      nested.appendingPathComponent("向き.JPG"), width: 400, height: 200, type: .jpeg, orientation: 6)
+    try image(nested.appendingPathComponent("小さい.jpg"), width: 100, height: 80, type: .jpeg)
+    try image(
+      nested.appendingPathComponent("アニメ.gif"), width: 300, height: 200, type: .gif, count: 2)
+    try image(
+      nested.appendingPathComponent("複数.tiff"), width: 300, height: 200, type: .tiff, count: 2)
+    let preserved = [
+      "作品/ページ/小さい.jpg", "作品/ページ/アニメ.gif", "作品/ページ/複数.tiff", "説明.txt", ".隠しファイル",
+      "作品/ページ/記号 [1] # @.txt", "作品/ページ/前後空白 .txt ", "__MACOSX/._表紙", "入れ子.zip",
+    ]
+    try manager.createDirectory(
+      at: folder.appendingPathComponent("__MACOSX"), withIntermediateDirectories: false)
+    for path in preserved.dropFirst(3) {
+      try Data(path.utf8).write(to: folder.appendingPathComponent(path))
+    }
+    for type in ["zip", "7z", "tar"] {
+      let input = root.appendingPathComponent("元のアーカイブ.\(type)")
+      try archive(folder, at: input, type: type, logs: root)
+      let original = try Data(contentsOf: input)
+      let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
+      try expect(
+        result.resized == 3 && result.unchanged == 1 && result.unsupported == 2, "処理件数が不正：\(type)")
+      try expect(
+        result.output.lastPathComponent == "元のアーカイブ_200px"
+          + (type == "zip" ? "" : type == "7z" ? "_2" : "_3") + ".zip", "保存名または連番が不正")
+      try expect(try Data(contentsOf: input) == original, "入力アーカイブを変更した")
+      let output = root.appendingPathComponent("output-" + type)
+      try manager.createDirectory(at: output, withIntermediateDirectories: false)
+      _ = try tool.run(["x", "-o" + output.path, "--", result.output.path], logDirectory: root)
+      for path in preserved {
+        try expect(
+          try Data(contentsOf: folder.appendingPathComponent(path))
+            == Data(contentsOf: output.appendingPathComponent(path)), "維持対象のデータが変化：\(path)")
+      }
+      let jpg = try properties(output.appendingPathComponent("作品/ページ/縦.jpg"))
+      try expect(
+        jpg.0 == UTType.jpeg.identifier && jpg.1 == 133 && jpg.2 == 200, "JPEGの比率・長辺・形式が不正")
+      let png = try properties(output.appendingPathComponent("作品/ページ/透過.png"))
+      try expect(png.0 == UTType.png.identifier && png.1 == 200 && png.2 == 100, "PNGの寸法・形式が不正")
+      let pngImage = CGImageSourceCreateImageAtIndex(
+        CGImageSourceCreateWithURL(output.appendingPathComponent("作品/ページ/透過.png") as CFURL, nil)!,
+        0, nil)!
+      try expect(
+        [CGImageAlphaInfo.premultipliedLast, .premultipliedFirst, .first, .last].contains(
+          pngImage.alphaInfo), "PNGの透過情報が失われた")
+      let oriented = try properties(output.appendingPathComponent("作品/ページ/向き.JPG"))
+      try expect(oriented.1 == 100 && oriented.2 == 200 && oriented.3 == 1, "EXIFの向きが不正")
+      try expect(
+        manager.fileExists(atPath: output.appendingPathComponent("空フォルダ").path), "空フォルダが失われた")
+      try expect(
+        !manager.contentsOfDirectory(atPath: root.path).contains {
+          $0.hasPrefix(".ImageArchiveReducer-")
+        }, "保存先に作業領域が残った")
+    }
+  }
+
+  static func testQuality() throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let original = root.appendingPathComponent("original.jpg")
+    try image(original, width: 600, height: 400, type: .jpeg)
+    let low = root.appendingPathComponent("low.jpg")
+    let high = root.appendingPathComponent("high.jpg")
+    try manager.copyItem(at: original, to: low)
+    try manager.copyItem(at: original, to: high)
+    _ = try ImageReducer.reduce(
+      low, settings: ReductionSettings(longEdge: 300, jpegQuality: 10), temporaryDirectory: root)
+    _ = try ImageReducer.reduce(
+      high, settings: ReductionSettings(longEdge: 300, jpegQuality: 95), temporaryDirectory: root)
+    let lowData = try Data(contentsOf: low)
+    let highData = try Data(contentsOf: high)
+    try expect(lowData != highData && lowData.count < highData.count, "JPEG品質が反映されない")
+    let pngLow = root.appendingPathComponent("low.png")
+    let pngHigh = root.appendingPathComponent("high.png")
+    try image(pngLow, width: 400, height: 200, type: .png)
+    try manager.copyItem(at: pngLow, to: pngHigh)
+    _ = try ImageReducer.reduce(
+      pngLow, settings: ReductionSettings(longEdge: 200, jpegQuality: 10), temporaryDirectory: root)
+    _ = try ImageReducer.reduce(
+      pngHigh, settings: ReductionSettings(longEdge: 200, jpegQuality: 95), temporaryDirectory: root
+    )
+    try expect(try Data(contentsOf: pngLow) == Data(contentsOf: pngHigh), "JPEG品質がPNGへ影響した")
+  }
+
+  static func testOtherImagesAndSourceChange() throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    for type in [UTType.gif, .tiff, .bmp] {
+      let url = root.appendingPathComponent("single." + type.preferredFilenameExtension!)
+      try image(url, width: 400, height: 200, type: type)
+      _ = try ImageReducer.reduce(url, settings: settings, temporaryDirectory: root)
+      let saved = try properties(url)
+      try expect(
+        saved.0 == type.identifier && saved.1 == 200 && saved.2 == 100, "単一画像の形式・寸法が不正：\(type)")
+    }
+    let vector = root.appendingPathComponent("vector.svg")
+    let vectorData = Data(
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"200\"/>".utf8)
+    try vectorData.write(to: vector)
+    let outcome = try ImageReducer.reduce(vector, settings: settings, temporaryDirectory: root)
+    try expect(
+      try outcome == .unsupported && Data(contentsOf: vector) == vectorData, "読み込み非対応の画像を維持できない")
+
+    let empty = root.appendingPathComponent("empty")
+    try manager.createDirectory(at: empty, withIntermediateDirectories: false)
+    let input = root.appendingPathComponent("empty.zip")
+    try archive(empty, at: input, type: "zip", logs: root)
+    let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
+    try expect(try tool.catalog(result.output, logs: root).entries.isEmpty, "空アーカイブを維持できない")
+    try manager.removeItem(at: result.output)
+    do {
+      _ = try ArchiveReducer().reduce(input, settings: settings) { progress in
+        if progress.message == "ZIPの内容を検証中" {
+          try? manager.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: input.path)
+        }
+      }
+    } catch {
+      try expect(error.localizedDescription.contains("変更された"), "元アーカイブの変更検出が不正")
+      try expect(!manager.fileExists(atPath: result.output.path), "元アーカイブ変更後に出力を保存した")
+      return
+    }
+    throw TestFailure(description: "元アーカイブの変更を検出できない")
+  }
+
+  static func testPublicationProtectsExistingItems() throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let input = root.appendingPathComponent("入力.zip")
+    let occupied = root.appendingPathComponent("入力_200px.zip")
+    let occupiedDirectory = root.appendingPathComponent("入力_200px_2.zip")
+    let occupiedLink = root.appendingPathComponent("入力_200px_3.zip")
+    let linkTarget = root.appendingPathComponent("リンク先")
+    let archive = root.appendingPathComponent("完成前.tmp")
+    let existing = Data("上書き禁止".utf8)
+    let payload = Data("完成したZIPの代替データ".utf8)
+    try existing.write(to: occupied)
+    try manager.createDirectory(at: occupiedDirectory, withIntermediateDirectories: false)
+    try manager.createSymbolicLink(at: occupiedLink, withDestinationURL: linkTarget)
+    try payload.write(to: archive)
+    let output = try ArchiveReducer.publish(archive, beside: input, longEdge: 200)
+    try expect(output.lastPathComponent == "入力_200px_4.zip", "既存項目を避けた連番にならない")
+    try expect(
+      try Data(contentsOf: output) == payload && Data(contentsOf: occupied) == existing,
+      "完成品または既存ファイルの内容が変化した")
+    try expect(
+      try occupiedDirectory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true,
+      "既存フォルダを上書きした")
+    try expect(
+      try manager.destinationOfSymbolicLink(atPath: occupiedLink.path) == linkTarget.path,
+      "既存リンクを上書きした")
+    try expect(!manager.fileExists(atPath: linkTarget.path), "リンク先を作成した")
+  }
+
+  static func testExternalDirectory(_ parent: URL) throws {
+    guard try parent.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+      throw TestFailure(description: "REDUCER_TEST_DIRECTORYには既存のフォルダを指定してください。")
+    }
+    let root = parent.appendingPathComponent("ImageArchiveReducer-Tests-" + UUID().uuidString)
+    try manager.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? manager.removeItem(at: root) }
+    let workspace = try Self.root()
+    defer { try? manager.removeItem(at: workspace) }
+    let files = workspace.appendingPathComponent("input")
+    try manager.createDirectory(
+      at: files.appendingPathComponent("日本語フォルダ/空フォルダ"), withIntermediateDirectories: true)
+    try image(
+      files.appendingPathComponent("日本語フォルダ/表紙 01.jpg"), width: 600, height: 400, type: .jpeg)
+    try image(files.appendingPathComponent("小さい.png"), width: 100, height: 50, type: .png)
+    let text = Data("NAS上でも同梱ファイルを維持します。".utf8)
+    try text.write(to: files.appendingPathComponent("説明.txt"))
+    let occupied = root.appendingPathComponent("NAS検証_200px.zip")
+    let occupiedData = Data("既存ファイルを上書きしません。".utf8)
+    try occupiedData.write(to: occupied)
+    let occupiedDirectory = root.appendingPathComponent("NAS検証_200px_2.zip")
+    try manager.createDirectory(at: occupiedDirectory, withIntermediateDirectories: false)
+    var sequence = 3
+    for type in ["zip", "7z", "tar"] {
+      let input = root.appendingPathComponent("NAS検証." + type)
+      try archive(files, at: input, type: type, logs: workspace)
+      let original = try Data(contentsOf: input)
+      for _ in 0..<2 {
+        let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
+        try expect(result.output.lastPathComponent == "NAS検証_200px_\(sequence).zip", "NAS上の連番が不正")
+        try expect(result.resized == 1 && result.unchanged == 1, "NAS上での画像処理件数が不正")
+        try expect(
+          try Data(contentsOf: input) == original && Data(contentsOf: occupied) == occupiedData,
+          "NAS上の元ファイルまたは既存の保存先が変化した")
+        let verified = workspace.appendingPathComponent("verified-\(sequence)")
+        _ = try tool.run(
+          ["x", "-o" + verified.path, "--", result.output.path], logDirectory: workspace)
+        let jpg = try properties(verified.appendingPathComponent("日本語フォルダ/表紙 01.jpg"))
+        try expect(jpg.1 == 200 && jpg.2 == 133, "NASに保存したJPEGの寸法が不正")
+        try expect(
+          try Data(contentsOf: verified.appendingPathComponent("説明.txt")) == text,
+          "NASに保存した同梱データが変化した")
+        try expect(
+          try Data(contentsOf: verified.appendingPathComponent("小さい.png"))
+            == Data(contentsOf: files.appendingPathComponent("小さい.png")), "上限以下の画像が変化した")
+        try expect(
+          manager.fileExists(atPath: verified.appendingPathComponent("日本語フォルダ/空フォルダ").path),
+          "NASに保存した空フォルダが失われた")
+        sequence += 1
+      }
+    }
+    try expect(
+      try occupiedDirectory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true,
+      "NAS上の既存フォルダを上書きした")
+    try expect(
+      try manager.contentsOfDirectory(atPath: root.path).allSatisfy {
+        !$0.hasPrefix(".ImageArchiveReducer-")
+      }, "NAS上に作業領域が残った")
+  }
+
+  static func testRAR() throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .appendingPathComponent("Fixtures")
+    for name in ["sample-rar4", "sample-rar5"] {
+      let input = root.appendingPathComponent(name + ".rar")
+      try manager.copyItem(at: fixtures.appendingPathComponent(name + ".rar"), to: input)
+      if name == "sample-rar4" {
+        try mustFail(input, containing: "リンク")
+        // 元のRAR4フィクスチャからリンクのブロックだけを除いた通常例も作る。
+        let bytes = try Data(contentsOf: input)
+        var filtered = Data(bytes.prefix(7))
+        var offset = 7
+        while offset < bytes.count {
+          let headerSize = Int(bytes[offset + 5]) | Int(bytes[offset + 6]) << 8
+          let flags = Int(bytes[offset + 3]) | Int(bytes[offset + 4]) << 8
+          let packed =
+            flags & 0x8000 == 0
+            ? 0 : (0..<4).reduce(0) { $0 | Int(bytes[offset + 7 + $1]) << ($1 * 8) }
+          let isFile = bytes[offset + 2] == 0x74
+          let nameLength = isFile ? Int(bytes[offset + 26]) | Int(bytes[offset + 27]) << 8 : 0
+          let fileName =
+            isFile
+            ? String(decoding: bytes[(offset + 32)..<(offset + 32 + nameLength)], as: UTF8.self)
+            : ""
+          let end = offset + headerSize + packed
+          if fileName != "testlink" { filtered.append(bytes[offset..<end]) }
+          offset = end
+        }
+        try filtered.write(to: input)
+      }
+      let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
+      let before = try tool.catalog(input, logs: root)
+      let after = try tool.catalog(result.output, logs: root)
+      try expect(
+        before.paths == after.paths && before.files.map(\.size) == after.files.map(\.size),
+        "RARの変換に失敗")
+    }
+  }
+
+  static func testFailures() throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let folder = root.appendingPathComponent("input")
+    try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+    try Data("破損した画像".utf8).write(to: folder.appendingPathComponent("broken.jpg"))
+    let broken = root.appendingPathComponent("broken.zip")
+    try archive(folder, at: broken, type: "zip", logs: root)
+    try mustFail(broken, containing: "画像を読み取れません")
+    let encrypted = root.appendingPathComponent("encrypted.zip")
+    try archive(folder, at: encrypted, type: "zip", logs: root, extra: ["-psecret"])
+    try mustFail(encrypted, containing: "暗号化")
+    let brokenArchive = root.appendingPathComponent("invalid.zip")
+    try Data("broken".utf8).write(to: brokenArchive)
+    try mustFail(brokenArchive, containing: "7-Zip")
+    try expect(
+      try manager.contentsOfDirectory(atPath: root.path).allSatisfy {
+        !$0.contains("px.zip") && !$0.hasPrefix(".ImageArchiveReducer-")
+      }, "失敗時にZIPまたは作業領域が残った")
+  }
+
+  static func mustFail(_ input: URL, containing message: String) throws {
+    do {
+      _ = try ArchiveReducer().reduce(input, settings: settings) { _ in }
+    } catch {
+      try expect(error.localizedDescription.contains(message), "エラー内容が不正：\(error)")
+      return
+    }
+    throw TestFailure(description: "失敗すべき処理が成功した")
+  }
+
+  static func testUnsafeCatalogs() throws {
+    let records = [
+      "Path = ../outside\nSize = 1\nFolder = -\n",
+      "Path = /absolute\nSize = 1\nFolder = -\n",
+      "Path = link\nSize = 1\nFolder = -\nSymbolic Link = /tmp\n",
+      "Path = fifo\nSize = 0\nFolder = -\nAttributes =  prw-r--r--\n",
+      "Path = a\nSize = 1\nFolder = -\n\nPath = a\nSize = 1\nFolder = -\n",
+      "Path = A/x\nSize = 1\nFolder = -\n\nPath = a/y\nSize = 1\nFolder = -\n",
+      "Path = x\nSize = 1\nFolder = -\n\nPath = x/y\nSize = 1\nFolder = -\n",
+      "Path = secret\nSize = 1\nEncrypted = +\n",
+      "Path = multi\nSize = 1\nSplit After = +\n",
+      "Path = 改行\nを含む名前\nSize = 1\n",
+    ]
+    for record in records {
+      do { _ = try ArchiveCatalog(text: "Type = zip\n----------\n" + record) } catch { continue }
+      throw TestFailure(description: "危険な一覧を受け入れた：\(record)")
+    }
+  }
+
+  static func testCancellation() async throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let folder = root.appendingPathComponent("input")
+    try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+    try image(folder.appendingPathComponent("image.png"), width: 400, height: 200, type: .png)
+    let input = root.appendingPathComponent("cancel.zip")
+    try archive(folder, at: input, type: "zip", logs: root)
+    let task = Task.detached {
+      try ArchiveReducer().reduce(input, settings: settings) { progress in
+        if progress.message == "ZIPを作成中" { withUnsafeCurrentTask { $0?.cancel() } }
+      }
+    }
+    do {
+      _ = try await task.value
+      throw TestFailure(description: "キャンセルが反映されない")
+    } catch is CancellationError {}
+    try expect(
+      !manager.fileExists(atPath: root.appendingPathComponent("cancel_200px.zip").path),
+      "キャンセルしたZIPが残った")
+    try expect(
+      try manager.contentsOfDirectory(atPath: root.path).allSatisfy {
+        !$0.hasPrefix(".ImageArchiveReducer-")
+      }, "キャンセル後に作業領域が残った")
+
+    let script = root.appendingPathComponent("slow-tool")
+    try Data("#!/bin/sh\ntrap '' TERM\necho $$ > \"$0.pid\"\nwhile :; do :; done\n".utf8).write(
+      to: script)
+    try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+    let slow = Task.detached {
+      try ArchiveTool(executable: script).run(["l"], logDirectory: root)
+    }
+    for _ in 0..<300 {
+      if manager.fileExists(atPath: script.path + ".pid") { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let pid = try String(contentsOfFile: script.path + ".pid", encoding: .utf8).trimmingCharacters(
+      in: .whitespacesAndNewlines)
+    let start = ContinuousClock.now
+    slow.cancel()
+    do {
+      _ = try await slow.value
+      throw TestFailure(description: "子プロセスのキャンセルに失敗")
+    } catch is CancellationError {}
+    try expect(start.duration(to: .now) < .seconds(2), "子プロセスの停止が遅い")
+    try expect(kill(Int32(pid)!, 0) == -1 && errno == ESRCH, "子プロセスが残った")
+  }
+
+  @MainActor
+  static func testModel() async throws {
+    let defaults = MemoryDefaults()
+    let model = ReducerModel(defaults: defaults)
+    try expect(model.settings?.longEdge == 2000 && model.settings?.jpegQuality == 85, "設定の初期値が不正")
+    model.longEdgeText = "1500"
+    model.qualitySlider = 70
+    let restored = ReducerModel(defaults: defaults)
+    try expect(
+      restored.settings?.longEdge == 1500 && restored.settings?.jpegQuality == 70, "設定を復元できない")
+    model.qualityText = "101"
+    try expect(model.settings == nil, "無効な品質を受け入れた")
+    model.qualityText = "85"
+    model.longEdgeText = "0"
+    try expect(model.settings == nil, "無効な長辺を受け入れた")
+    model.longEdgeText = "200"
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let folder = root.appendingPathComponent("input")
+    try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+    try image(folder.appendingPathComponent("image.png"), width: 400, height: 200, type: .png)
+    let input = root.appendingPathComponent("queue.zip")
+    try archive(folder, at: input, type: "zip", logs: root)
+    let second = root.appendingPathComponent("second.zip")
+    try manager.copyItem(at: input, to: second)
+    model.enqueue([input, second, input])
+    try expect(model.jobs.count == 2, "処理中の同一ファイルを重複追加した")
+    model.qualityText = "95"
+    try expect(model.jobs.allSatisfy { $0.settings.jpegQuality == 85 }, "追加後に設定が変化した")
+    model.cancel(model.jobs[1].id)
+    for _ in 0..<1000 {
+      if !model.hasActiveJobs { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    try expect(
+      model.jobs[0].state == .completed && model.jobs[1].state == .cancelled, "キューの完了・キャンセルが不正")
+    try expect(
+      !manager.fileExists(atPath: root.appendingPathComponent("second_200px.zip").path),
+      "待機中キャンセルが反映されない")
+    model.qualityText = "85"
+    let provider = NSItemProvider(item: second as NSURL, typeIdentifier: UTType.fileURL.identifier)
+    try expect(model.acceptDrop([provider]), "ファイルURLのドロップを受け付けない")
+    model.longEdgeText = "300"
+    for _ in 0..<1000 {
+      if model.jobs.count == 3 && !model.hasActiveJobs { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    try expect(model.jobs.count == 3 && model.jobs[2].state == .completed, "ドロップからの処理が完了しない")
+    try expect(model.jobs[2].settings.longEdge == 200, "ドロップ後の設定変更が処理へ影響した")
+    model.enqueue([input, second])
+    await model.stop()
+    try expect(!model.hasActiveJobs, "終了時にキューが残った")
+  }
+
+  static func main() async {
+    do {
+      try testRoundTrip()
+      print("成功：ZIP・7z・TARの縮小、内部名・構造・データ維持、連番")
+      try testQuality()
+      print("成功：JPEG品質の適用、PNGへの非適用")
+      try testOtherImagesAndSourceChange()
+      print("成功：GIF・TIFF・BMPの縮小、非対応画像と空ZIPの維持、入力の変更検出")
+      try testPublicationProtectsExistingItems()
+      print("成功：保存先の既存ファイル・フォルダ・リンクの保護")
+      try testLegacyNames()
+      print("成功：CP932・UTF-8・Unicode拡張の混在、記号と空白の保持")
+      try testRAR()
+      print("成功：RAR4・RAR5のZIP変換")
+      try testFailures()
+      print("成功：破損画像・暗号化・破損アーカイブの失敗と後始末")
+      try testUnsafeCatalogs()
+      print("成功：パス逸脱・リンク・衝突・分割の拒否")
+      try await testCancellation()
+      print("成功：処理キャンセルと子プロセスの強制停止")
+      try await testModel()
+      print("成功：設定保存・復元、入力検証、キュー、設定の固定")
+      if let directory = ProcessInfo.processInfo.environment["REDUCER_TEST_DIRECTORY"] {
+        try testExternalDirectory(URL(fileURLWithPath: directory, isDirectory: true))
+        print("成功：指定フォルダでZIP・7z・TARを各2回変換、元ファイルと既存項目の保護、内部構造・縮小画像の検証")
+      }
+    } catch {
+      fputs("失敗：\(error)\n", stderr)
+      exit(1)
+    }
+  }
+}
