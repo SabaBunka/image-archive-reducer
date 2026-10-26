@@ -1,0 +1,15 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "画像アーカイブ容量削減をデバッグ",
+            "type": "swift",
+            "request": "launch",
+            "program": "${workspaceFolder}/画像アーカイブ容量削減.app/Contents/MacOS/ImageArchiveReducer",
+            "cwd": "${workspaceFolder}",
+            "args": [],
+            "stopOnEntry": false,
+            "preLaunchTask": "画像アーカイブ容量削減: デバッグビルド"
+        }
+    ]
+}

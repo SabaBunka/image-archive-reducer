@@ -1,0 +1,19 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "画像アーカイブ容量削減: デバッグビルド",
+            "type": "process",
+            "command": "sh",
+            "args": ["${workspaceFolder}/Scripts/build-app.sh", "debug"],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": ["$swiftc"],
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            }
+        }
+    ]
+}
