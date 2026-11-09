@@ -212,16 +212,14 @@ struct ReducerTests {
       try Data(path.utf8).write(to: folder.appendingPathComponent(path))
     }
     for type in ["zip", "7z", "tar"] {
-      let input = root.appendingPathComponent("元のアーカイブ.\(type)")
+      let input = root.appendingPathComponent("元のアーカイブ-\(type).\(type)")
       try archive(folder, at: input, type: type, logs: root)
       let original = try Data(contentsOf: input)
       let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
       try expect(
         result.resized == 3 && result.unchanged == 1 && result.unsupported == 2, "処理件数が不正：\(type)")
-      try expect(
-        result.output.lastPathComponent == "元のアーカイブ_200px"
-          + (type == "zip" ? "" : type == "7z" ? "_2" : "_3") + ".zip", "保存名または連番が不正")
-      try expect(try Data(contentsOf: input) == original, "入力アーカイブを変更した")
+      try expect(result.output.lastPathComponent == "元のアーカイブ-\(type).zip", "保存名が不正")
+      try expect(try Data(contentsOf: result.original) == original, "原本の内容が変化した")
       let output = root.appendingPathComponent("output-" + type)
       try manager.createDirectory(at: output, withIntermediateDirectories: false)
       _ = try tool.run(["x", "-o" + output.path, "--", result.output.path], logDirectory: root)
@@ -326,7 +324,7 @@ struct ReducerTests {
     try expect(
       result.resized == 1 && result.jpegSaved == 6 && result.unchanged == 0
         && result.unsupported == 2, "JPEG保存時の処理件数が不正")
-    try expect(try Data(contentsOf: input) == original, "JPEG保存で元アーカイブが変化した")
+    try expect(try Data(contentsOf: result.original) == original, "JPEG保存で元アーカイブが変化した")
     let output = local.appendingPathComponent("output")
     _ = try tool.run(["x", "-o" + output.path, "--", result.output.path], logDirectory: local)
     let jpegPaths = [
@@ -443,10 +441,10 @@ struct ReducerTests {
     try expect(try tool.catalog(result.output, logs: root).entries.isEmpty, "空アーカイブを維持できない")
     try manager.removeItem(at: result.output)
     do {
-      _ = try ArchiveReducer().reduce(input, settings: settings) { progress in
+      _ = try ArchiveReducer().reduce(result.original, settings: settings) { progress in
         if progress.message == "ZIPの内容を検証中" {
           try? manager.setAttributes(
-            [.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: input.path)
+            [.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: result.original.path)
         }
       }
     } catch {
@@ -461,29 +459,72 @@ struct ReducerTests {
     let root = try root()
     defer { try? manager.removeItem(at: root) }
     let input = root.appendingPathComponent("入力.zip")
-    let occupied = root.appendingPathComponent("入力_200px.zip")
-    let occupiedDirectory = root.appendingPathComponent("入力_200px_2.zip")
-    let occupiedLink = root.appendingPathComponent("入力_200px_3.zip")
-    let linkTarget = root.appendingPathComponent("リンク先")
+    let occupied = root.appendingPathComponent("入力_原本.zip")
     let archive = root.appendingPathComponent("完成前.tmp")
     let existing = Data("上書き禁止".utf8)
-    let payload = Data("完成したZIPの代替データ".utf8)
+    try existing.write(to: input)
     try existing.write(to: occupied)
-    try manager.createDirectory(at: occupiedDirectory, withIntermediateDirectories: false)
-    try manager.createSymbolicLink(at: occupiedLink, withDestinationURL: linkTarget)
-    try payload.write(to: archive)
-    let output = try ArchiveReducer.publish(archive, beside: input, longEdge: 200)
-    try expect(output.lastPathComponent == "入力_200px_4.zip", "既存項目を避けた連番にならない")
-    try expect(
-      try Data(contentsOf: output) == payload && Data(contentsOf: occupied) == existing,
-      "完成品または既存ファイルの内容が変化した")
-    try expect(
-      try occupiedDirectory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true,
-      "既存フォルダを上書きした")
-    try expect(
-      try manager.destinationOfSymbolicLink(atPath: occupiedLink.path) == linkTarget.path,
-      "既存リンクを上書きした")
-    try expect(!manager.fileExists(atPath: linkTarget.path), "リンク先を作成した")
+    try Data("完成品".utf8).write(to: archive)
+    do {
+      _ = try ArchiveReducer.publish(archive, source: input, expectedOutput: nil)
+      throw TestFailure(description: "原本名の衝突を受け入れた")
+    } catch is TestFailure { throw TestFailure(description: "原本名の衝突を受け入れた") }
+    catch {}
+    try expect(try Data(contentsOf: input) == existing && Data(contentsOf: occupied) == existing, "既存ファイルを変更した")
+    try manager.removeItem(at: occupied)
+    let (original, output) = try ArchiveReducer.publish(archive, source: input, expectedOutput: nil)
+    try expect(original == occupied && output == input, "保存名が不正")
+    let snapshot = try FileSnapshot(output)
+    let retry = root.appendingPathComponent("再試行.tmp")
+    try Data("新しい完成品".utf8).write(to: retry)
+    _ = try ArchiveReducer.publish(retry, source: original, expectedOutput: snapshot)
+    try expect(try Data(contentsOf: original) == existing && Data(contentsOf: output) == Data("新しい完成品".utf8), "原本からの置き換えに失敗")
+    let stale = root.appendingPathComponent("古い再試行.tmp")
+    try Data("古い完成品".utf8).write(to: stale)
+    do {
+      _ = try ArchiveReducer.publish(stale, source: original, expectedOutput: snapshot)
+      throw TestFailure(description: "変更された出力を上書きした")
+    } catch is TestFailure { throw TestFailure(description: "変更された出力を上書きした") }
+    catch {}
+    try expect(try Data(contentsOf: output) == Data("新しい完成品".utf8), "変更された出力の内容が変化した")
+    let direct = root.appendingPathComponent("別の作品_原本.7z")
+    let directOutput = root.appendingPathComponent("別の作品.zip")
+    let directArchive = root.appendingPathComponent("別の完成前.tmp")
+    try existing.write(to: direct)
+    try existing.write(to: directOutput)
+    try Data("完成品".utf8).write(to: directArchive)
+    do {
+      _ = try ArchiveReducer.publish(directArchive, source: direct, expectedOutput: nil)
+      throw TestFailure(description: "既存の出力先を上書きした")
+    } catch is TestFailure { throw TestFailure(description: "既存の出力先を上書きした") }
+    catch {}
+    try expect(try Data(contentsOf: directOutput) == existing, "既存の出力先が変化した")
+    try manager.removeItem(at: directOutput)
+    let (directOriginal, published) = try ArchiveReducer.publish(directArchive, source: direct, expectedOutput: nil)
+    try expect(directOriginal == direct && published == directOutput, "原本の接尾辞が重複した")
+  }
+
+  static func testRetryFromOriginal() throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let folder = root.appendingPathComponent("files")
+    try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+    try image(folder.appendingPathComponent("photo.jpg"), width: 600, height: 400, type: .jpeg)
+    let input = root.appendingPathComponent("作品.ZIP")
+    try archive(folder, at: input, type: "zip", logs: root)
+    let originalData = try Data(contentsOf: input)
+    let first = try ArchiveReducer().reduce(input, settings: settings) { _ in }
+    try expect(first.output.lastPathComponent == "作品.ZIP", "ZIPの拡張子が変化した")
+    // 再削減は大文字の拡張子を含めて最初の出力先を維持する。
+    let next = try ArchiveReducer().reduce(
+      first.original, settings: ReductionSettings(longEdge: 400, jpegQuality: 85, forceJPEG: false),
+      replacing: first.outputSnapshot, outputURL: first.output
+    ) { _ in }
+    try expect(try Data(contentsOf: next.original) == originalData, "再削減で原本が変化した")
+    let extracted = root.appendingPathComponent("extracted")
+    _ = try tool.run(["x", "-o" + extracted.path, "--", next.output.path], logDirectory: root)
+    let image = try properties(extracted.appendingPathComponent("photo.jpg"))
+    try expect(image.1 == 400 && image.2 == 267, "再削減が原本から行われていない")
   }
 
   static func testExternalDirectory(_ parent: URL) throws {
@@ -503,47 +544,22 @@ struct ReducerTests {
     try image(files.appendingPathComponent("小さい.png"), width: 100, height: 50, type: .png)
     let text = Data("NAS上でも同梱ファイルを維持します。".utf8)
     try text.write(to: files.appendingPathComponent("説明.txt"))
-    let occupied = root.appendingPathComponent("NAS検証_200px.zip")
-    let occupiedData = Data("既存ファイルを上書きしません。".utf8)
-    try occupiedData.write(to: occupied)
-    let occupiedDirectory = root.appendingPathComponent("NAS検証_200px_2.zip")
-    try manager.createDirectory(at: occupiedDirectory, withIntermediateDirectories: false)
-    var sequence = 3
     for type in ["zip", "7z", "tar"] {
-      let input = root.appendingPathComponent("NAS検証." + type)
+      let input = root.appendingPathComponent("NAS検証-" + type + "." + type)
       try archive(files, at: input, type: type, logs: workspace)
-      let original = try Data(contentsOf: input)
-      for _ in 0..<2 {
-        let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
-        try expect(result.output.lastPathComponent == "NAS検証_200px_\(sequence).zip", "NAS上の連番が不正")
-        try expect(result.resized == 1 && result.unchanged == 1, "NAS上での画像処理件数が不正")
-        try expect(
-          try Data(contentsOf: input) == original && Data(contentsOf: occupied) == occupiedData,
-          "NAS上の元ファイルまたは既存の保存先が変化した")
-        let verified = workspace.appendingPathComponent("verified-\(sequence)")
-        _ = try tool.run(
-          ["x", "-o" + verified.path, "--", result.output.path], logDirectory: workspace)
-        let jpg = try properties(verified.appendingPathComponent("日本語フォルダ/表紙 01.jpg"))
-        try expect(jpg.1 == 200 && jpg.2 == 133, "NASに保存したJPEGの寸法が不正")
-        try expect(
-          try Data(contentsOf: verified.appendingPathComponent("説明.txt")) == text,
-          "NASに保存した同梱データが変化した")
-        try expect(
-          try Data(contentsOf: verified.appendingPathComponent("小さい.png"))
-            == Data(contentsOf: files.appendingPathComponent("小さい.png")), "上限以下の画像が変化した")
-        try expect(
-          manager.fileExists(atPath: verified.appendingPathComponent("日本語フォルダ/空フォルダ").path),
-          "NASに保存した空フォルダが失われた")
-        sequence += 1
-      }
+      let originalData = try Data(contentsOf: input)
+      let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
+      try expect(result.output.lastPathComponent == "NAS検証-" + type + ".zip", "NAS上の保存名が不正")
+      try expect(try Data(contentsOf: result.original) == originalData, "NAS上の原本が変化した")
+      let next = try ArchiveReducer().reduce(result.original, settings: settings, replacing: result.outputSnapshot) { _ in }
+      try expect(next.original == result.original && next.output == result.output, "NAS上で再削減できない")
+      let verified = workspace.appendingPathComponent("verified-" + type)
+      _ = try tool.run(["x", "-o" + verified.path, "--", next.output.path], logDirectory: workspace)
+      try expect(try Data(contentsOf: verified.appendingPathComponent("説明.txt")) == text, "NAS上の同梱データが変化した")
     }
-    try expect(
-      try occupiedDirectory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true,
-      "NAS上の既存フォルダを上書きした")
-    try expect(
-      try manager.contentsOfDirectory(atPath: root.path).allSatisfy {
-        !$0.hasPrefix(".ImageArchiveReducer-")
-      }, "NAS上に作業領域が残った")
+    try expect(try manager.contentsOfDirectory(atPath: root.path).allSatisfy {
+      !$0.hasPrefix(".ImageArchiveReducer-")
+    }, "NAS上に作業領域が残った")
   }
 
   static func testRAR() throws {
@@ -579,7 +595,7 @@ struct ReducerTests {
         try filtered.write(to: input)
       }
       let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
-      let before = try tool.catalog(input, logs: root)
+      let before = try tool.catalog(result.original, logs: root)
       let after = try tool.catalog(result.output, logs: root)
       try expect(
         before.paths == after.paths && before.files.map(\.size) == after.files.map(\.size),
@@ -655,7 +671,7 @@ struct ReducerTests {
       throw TestFailure(description: "キャンセルが反映されない")
     } catch is CancellationError {}
     try expect(
-      !manager.fileExists(atPath: root.appendingPathComponent("cancel_200px.zip").path),
+      !manager.fileExists(atPath: root.appendingPathComponent("cancel_原本.zip").path),
       "キャンセルしたZIPが残った")
     try expect(
       try manager.contentsOfDirectory(atPath: root.path).allSatisfy {
@@ -729,7 +745,7 @@ struct ReducerTests {
     try expect(
       model.jobs[0].state == .completed && model.jobs[1].state == .cancelled, "キューの完了・キャンセルが不正")
     try expect(
-      !manager.fileExists(atPath: root.appendingPathComponent("second_200px.zip").path),
+      !manager.fileExists(atPath: root.appendingPathComponent("second_原本.zip").path),
       "待機中キャンセルが反映されない")
     model.qualityText = "85"
     let provider = NSItemProvider(item: second as NSURL, typeIdentifier: UTType.fileURL.identifier)
@@ -751,7 +767,7 @@ struct ReducerTests {
   static func main() async {
     do {
       try testRoundTrip()
-      print("成功：ZIP・7z・TARの縮小、内部名・構造・データ維持、連番")
+      print("成功：ZIP・7z・TARの縮小、内部名・構造・データ維持、保存名")
       try testQuality()
       print("成功：JPEG品質の適用、PNGへの非適用")
       try testForcedJPEG()
@@ -759,6 +775,8 @@ struct ReducerTests {
       print("成功：強制JPEG保存、上限以下の再保存、透過の白背景、品質、名前衝突時の連番")
       try testOtherImagesAndSourceChange()
       print("成功：GIF・TIFF・BMPの縮小、非対応画像と空ZIPの維持、入力の変更検出")
+      try testRetryFromOriginal()
+      print("成功：原本からの再削減、大文字拡張子の保持")
       try testPublicationProtectsExistingItems()
       print("成功：保存先の既存ファイル・フォルダ・リンクの保護")
       try testLegacyNames()

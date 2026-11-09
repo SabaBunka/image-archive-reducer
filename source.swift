@@ -17,8 +17,29 @@ struct ReductionProgress: Sendable {
   var fraction: Double? = nil
 }
 
+struct FileSnapshot: Equatable, Sendable {
+  let size: UInt64
+  let modified: Date
+  let number: UInt64?
+
+  init(_ url: URL) throws {
+    let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+    guard let size = (attributes[.size] as? NSNumber)?.uint64Value,
+      let modified = attributes[.modificationDate] as? Date,
+      attributes[.type] as? FileAttributeType == .typeRegular
+    else { throw ReductionError.message("通常のファイルを確認できません：\(url.lastPathComponent)") }
+    self.size = size
+    self.modified = modified
+    let persistent = (try? url.resourceValues(forKeys: [.volumeSupportsPersistentIDsKey])
+      .volumeSupportsPersistentIDs) == true
+    number = persistent ? (attributes[.systemFileNumber] as? NSNumber)?.uint64Value : nil
+  }
+}
+
 struct ReductionResult: Sendable {
+  let original: URL
   let output: URL
+  let outputSnapshot: FileSnapshot
   let originalBytes: Int64
   let outputBytes: Int64
   let resized: Int
@@ -537,7 +558,7 @@ struct ArchiveReducer: Sendable {
   var tool = ArchiveTool.bundled
 
   func reduce(
-    _ input: URL, settings: ReductionSettings, progress: @Sendable (ReductionProgress) -> Void
+    _ input: URL, settings: ReductionSettings, replacing expectedOutput: FileSnapshot? = nil, outputURL: URL? = nil, progress: @Sendable (ReductionProgress) -> Void
   ) throws -> ReductionResult {
     guard settings.isValid else {
       throw ReductionError.message("長辺は1〜100000px、JPEG品質は1〜100で指定してください。")
@@ -664,34 +685,54 @@ struct ArchiveReducer: Sendable {
     let outputBytes =
       (try manager.attributesOfItem(atPath: archive.path)[.size] as? NSNumber)?.int64Value ?? 0
     try Task.checkCancellation()
-    let output = try Self.publish(archive, beside: source, longEdge: settings.longEdge)
+    let (originalURL, output) = try Self.publish(archive, source: source, expectedOutput: expectedOutput, outputURL: outputURL)
     return ReductionResult(
-      output: output, originalBytes: (original[.size] as? NSNumber)?.int64Value ?? 0,
+      original: originalURL, output: output, outputSnapshot: try FileSnapshot(output), originalBytes: (original[.size] as? NSNumber)?.int64Value ?? 0,
       outputBytes: outputBytes, resized: resized, jpegSaved: jpegSaved, unchanged: unchanged,
       unsupported: unsupported)
   }
 
-  static func publish(_ archive: URL, beside source: URL, longEdge: Int) throws -> URL {
-    let base = source.deletingPathExtension().lastPathComponent + "_\(longEdge)px"
-    for index in 1...100_000 {
-      try Task.checkCancellation()
-      let name = base + (index == 1 ? "" : "_\(index)") + ".zip"
-      let output = source.deletingLastPathComponent().appendingPathComponent(name)
+  static func publish(
+    _ archive: URL, source: URL, expectedOutput: FileSnapshot?, outputURL: URL? = nil
+  ) throws -> (URL, URL) {
+    let manager = FileManager.default
+    let directory = source.deletingLastPathComponent()
+    let name = source.deletingPathExtension().lastPathComponent
+    let isOriginal = name.hasSuffix("_原本")
+    let base = isOriginal ? String(name.dropLast("_原本".count)) : name
+    guard !base.isEmpty else { throw ReductionError.message("出力ファイル名が空になります。") }
+    let original = isOriginal ? source : directory.appendingPathComponent(name + "_原本")
+      .appendingPathExtension(source.pathExtension)
+    let output = outputURL ?? (!isOriginal && source.pathExtension.lowercased() == "zip"
+      ? source : directory.appendingPathComponent(base).appendingPathExtension("zip"))
+    if let expectedOutput {
+      guard isOriginal, (try? FileSnapshot(output)) == expectedOutput else {
+        throw ReductionError.message("削減済みファイルが移動・変更されたため、上書きを中止しました。")
+      }
+      _ = try manager.replaceItemAt(output, withItemAt: archive)
+    } else {
+      // 元ファイルを移動する前に衝突を確認し、移動時にも上書きを拒否する。
+      if output.path != source.path && (try? manager.attributesOfItem(atPath: output.path)) != nil {
+        throw ReductionError.message("保存先が既に存在します：\(output.lastPathComponent)")
+      }
+      if !isOriginal {
+        try manager.moveItem(at: source, to: original)
+      }
       do {
-        // RENAME_EXCLに未対応のSMBでも使える、上書きを拒否する標準APIを使う。
-        try FileManager.default.moveItem(at: archive, to: output)
-        return output
+        try manager.moveItem(at: archive, to: output)
       } catch {
-        let nsError = error as NSError
-        guard
-          (nsError.domain == NSCocoaErrorDomain
-            && nsError.code == CocoaError.fileWriteFileExists.rawValue)
-            || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(EEXIST))
-        else { throw error }
+        if !isOriginal {
+          do { try manager.moveItem(at: original, to: source) }
+          catch {
+            throw ReductionError.message("保存に失敗し元の名前に戻せませんでした。原本は\(original.path)にあります。")
+          }
+        }
+        throw error
       }
     }
-    throw ReductionError.message("保存名の連番が上限に達しました。")
+    return (original, output)
   }
+
 }
 
 enum JobState {
@@ -703,6 +744,8 @@ struct ReductionJob: Identifiable {
   let id = UUID()
   let input: URL
   let settings: ReductionSettings
+  var replacing: FileSnapshot? = nil
+  var outputURL: URL? = nil
   var state = JobState.queued
   var progress = ReductionProgress(message: "待機中")
   var result: ReductionResult?
@@ -778,6 +821,17 @@ final class ReducerModel: ObservableObject {
     if runner == nil { runner = Task { await runQueue() } }
   }
 
+  func retry(_ job: ReductionJob, settings: ReductionSettings) {
+    guard let result = job.result else { return }
+    guard !jobs.contains(where: { $0.input == result.original && $0.state.isActive }) else {
+      notice = "この原本は既に処理待ちまたは処理中です。"
+      return
+    }
+    jobs.append(ReductionJob(input: result.original, settings: settings, replacing: result.outputSnapshot, outputURL: result.output))
+    notice = nil
+    if runner == nil { runner = Task { await runQueue() } }
+  }
+
   func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
     guard let dropSettings = settings else {
       notice = "長辺とJPEG品質に有効な整数を入力してください。"
@@ -845,7 +899,7 @@ final class ReducerModel: ObservableObject {
       let job = jobs[index]
       jobs[index].state = .running
       let task = Task.detached(priority: .userInitiated) {
-        try ArchiveReducer().reduce(job.input, settings: job.settings) { progress in
+        try ArchiveReducer().reduce(job.input, settings: job.settings, replacing: job.replacing, outputURL: job.outputURL) { progress in
           Task { @MainActor in
             guard let index = self.jobs.firstIndex(where: { $0.id == job.id }),
               self.jobs[index].state == .running
@@ -879,6 +933,7 @@ final class ReducerModel: ObservableObject {
 struct ContentView: View {
   @ObservedObject var model: ReducerModel
   @State private var dropTargeted = false
+  @State private var retryJob: ReductionJob?
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
@@ -954,7 +1009,7 @@ struct ContentView: View {
       }
       ScrollView {
         LazyVStack(spacing: 10) {
-          ForEach(model.jobs) { job in JobView(job: job, cancel: { model.cancel(job.id) }) }
+          ForEach(model.jobs) { job in JobView(job: job, cancel: { model.cancel(job.id) }, retry: { retryJob = job }) }
           if model.jobs.isEmpty {
             Text("追加すると自動で開始します。設定は追加した時点の値を使用します。")
               .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(24)
@@ -963,13 +1018,58 @@ struct ContentView: View {
       }
     }
     .padding(24).frame(minWidth: 660, minHeight: 650)
+    .sheet(item: $retryJob) { job in
+      RetryView(job: job) { settings in model.retry(job, settings: settings) }
+    }
     .onDrop(of: [UTType.fileURL.identifier], isTargeted: $dropTargeted, perform: model.acceptDrop)
+  }
+}
+
+struct RetryView: View {
+  let job: ReductionJob
+  let submit: (ReductionSettings) -> Void
+  @Environment(\.dismiss) private var dismiss
+  @State private var edge: String
+  @State private var quality: String
+  @State private var forceJPEG: Bool
+
+  init(job: ReductionJob, submit: @escaping (ReductionSettings) -> Void) {
+    self.job = job
+    self.submit = submit
+    _edge = State(initialValue: String(job.settings.longEdge))
+    _quality = State(initialValue: String(job.settings.jpegQuality))
+    _forceJPEG = State(initialValue: job.settings.forceJPEG)
+  }
+
+  private var settings: ReductionSettings? {
+    guard let edge = Int(edge), let quality = Int(quality) else { return nil }
+    let value = ReductionSettings(longEdge: edge, jpegQuality: quality, forceJPEG: forceJPEG)
+    return value.isValid ? value : nil
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      Text("原本から再削減").font(.headline)
+      Text(job.result?.original.lastPathComponent ?? "").lineLimit(1)
+      HStack { Text("長辺の上限"); TextField("2000", text: $edge).frame(width: 100); Text("px（1〜100000）") }
+      HStack { Text("JPEG品質"); TextField("85", text: $quality).frame(width: 100); Text("（1〜100）") }
+      Toggle("画像を強制的にJPEGで保存する", isOn: $forceJPEG)
+      Text("成功すると、この行の削減済みファイルを置き換えます。")
+        .font(.caption).foregroundStyle(.secondary)
+      HStack {
+        Spacer()
+        Button("キャンセル") { dismiss() }
+        Button("再削減") { if let settings { submit(settings); dismiss() } }
+          .disabled(settings == nil)
+      }
+    }.padding(24).frame(width: 440)
   }
 }
 
 struct JobView: View {
   let job: ReductionJob
   let cancel: () -> Void
+  let retry: () -> Void
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -1001,6 +1101,7 @@ struct JobView: View {
           Text(result.output.lastPathComponent).lineLimit(1).truncationMode(.middle).textSelection(
             .enabled)
           Spacer()
+          Button("設定を変更して再削減", action: retry)
           Button("Finderで表示") { NSWorkspace.shared.activateFileViewerSelecting([result.output]) }
         }
       }
