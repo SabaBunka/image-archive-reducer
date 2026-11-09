@@ -185,6 +185,24 @@ struct ReducerTests {
     }
   }
 
+  static func testUndecodableNames() throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let input = root.appendingPathComponent("判別不能.zip")
+    try rawZIP(input, entries: [(Data([0x81]), 0, nil), (Data("keep.txt".utf8), 0, nil)])
+    let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
+    let catalog = try tool.catalog(result.output, logs: root)
+    try expect(result.ignoredNames == 1 && catalog.files.map(\.path) == ["keep.txt"], "判別不能な項目の除外が不正")
+    var strict = settings
+    strict.ignoreUndecodableNames = false
+    do {
+      _ = try ArchiveReducer().reduce(input, settings: strict) { _ in }
+      throw ReductionError.message("判別不能な項目を拒否しなかった")
+    } catch let error as ReductionError {
+      try expect(error.localizedDescription.contains("文字コードを判別できません"), "想定外のエラー")
+    }
+  }
+
   static func testRoundTrip() throws {
     let root = try root()
     defer { try? manager.removeItem(at: root) }
@@ -688,6 +706,8 @@ struct ReducerTests {
     let model = ReducerModel(defaults: defaults)
     try expect(model.settings?.longEdge == 2000 && model.settings?.jpegQuality == 85, "設定の初期値が不正")
     try expect(model.forceJPEG && model.settings?.forceJPEG == true, "JPEG保存の初期値がオンにならない")
+    try expect(model.ignoreUndecodableNames && model.settings?.ignoreUndecodableNames == true, "無視設定の初期値が不正")
+    model.ignoreUndecodableNames = false
     model.longEdgeText = "1500"
     model.qualitySlider = 70
     model.forceJPEG = false
@@ -695,6 +715,9 @@ struct ReducerTests {
     try expect(
       restored.settings?.longEdge == 1500 && restored.settings?.jpegQuality == 70, "設定を復元できない")
     try expect(!restored.forceJPEG && restored.settings?.forceJPEG == false, "JPEG保存のオフを復元できない")
+    try expect(!restored.ignoreUndecodableNames && restored.settings?.ignoreUndecodableNames == false, "無視設定を復元できない")
+    model.ignoreUndecodableNames = true
+    try expect(ReducerModel(defaults: defaults).ignoreUndecodableNames, "無視設定のオンを復元できない")
     model.forceJPEG = true
     try expect(ReducerModel(defaults: defaults).forceJPEG, "JPEG保存のオンを復元できない")
     model.qualityText = "101"
@@ -809,6 +832,8 @@ struct ReducerTests {
       print("成功：保存先の既存ファイル・フォルダ・リンクの保護")
       try testLegacyNames()
       print("成功：CP932・UTF-8・Unicode拡張の混在、記号と空白の保持")
+      try testUndecodableNames()
+      print("成功：文字コードを判別できない項目の除外と拒否")
       try testRAR()
       print("成功：RAR4・RAR5のZIP変換")
       try testFailures()

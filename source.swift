@@ -9,6 +9,7 @@ struct ReductionSettings: Sendable {
   let longEdge: Int
   let jpegQuality: Int
   var forceJPEG = true
+  var ignoreUndecodableNames = true
   var isValid: Bool { (1...100_000).contains(longEdge) && (1...100).contains(jpegQuality) }
 }
 
@@ -47,6 +48,7 @@ struct ReductionResult: Sendable {
   let jpegSaved: Int
   let unchanged: Int
   let unsupported: Int
+  let ignoredNames: Int
 }
 
 enum ReductionError: LocalizedError {
@@ -169,10 +171,10 @@ struct ArchiveTool: Sendable {
     }
   }
 
-  func catalog(_ archive: URL, logs: URL) throws -> ArchiveCatalog {
+  func catalog(_ archive: URL, logs: URL, ignoreUndecodableNames: Bool = false) throws -> ArchiveCatalog {
     let text = try run(
       ["l", "-slt", "--", archive.path], logDirectory: logs, maximumBytes: 32 * 1024 * 1024)
-    return try ArchiveCatalog(text: text)
+    return try ArchiveCatalog(text: text, ignoreUndecodableNames: ignoreUndecodableNames)
   }
 
   func extract(_ entry: ArchiveCatalog.Entry, from archive: URL, to output: URL, logs: URL) throws {
@@ -197,6 +199,7 @@ struct ArchiveCatalog {
   }
   let entries: [Entry]
   let usesJapaneseEncoding: Bool
+  let ignoredNames: Int
   var files: [Entry] { entries.filter { !$0.isDirectory } }
 
   // 暗黙の親フォルダも含め、展開時に増減した項目を検出する。
@@ -213,7 +216,7 @@ struct ArchiveCatalog {
     return result
   }
 
-  init(text: String) throws {
+  init(text: String, ignoreUndecodableNames: Bool = false) throws {
     guard let separator = text.range(of: "----------\n") else {
       throw ReductionError.message("アーカイブの一覧を読み取れません。")
     }
@@ -232,6 +235,7 @@ struct ArchiveCatalog {
     let isZIP = header.split(separator: "\n").contains("Type = zip")
     var entries: [Entry] = []
     var japanese = false
+    var ignored = 0
     var explicitPaths = Set<String>()
     var allPaths: [String: (path: String, directory: Bool)] = [:]
     for record in text[separator.upperBound...].components(separatedBy: "\n\n") {
@@ -271,7 +275,14 @@ struct ArchiveCatalog {
         if !flags.contains("UTF8") && !flags.contains("up")
           && path.unicodeScalars.contains(where: { (0xEF80...0xEFFF).contains($0.value) })
         {
-          path = try Self.decodeJapanesePath(path)
+          guard let decoded = Self.decodeJapanesePath(path) else {
+            if ignoreUndecodableNames {
+              ignored += 1
+              continue
+            }
+            throw ReductionError.message("ZIP内のファイル名の文字コードを判別できません。")
+          }
+          path = decoded
           japanese = true
         }
       }
@@ -302,6 +313,7 @@ struct ArchiveCatalog {
     }
     self.entries = entries
     self.usesJapaneseEncoding = japanese
+    self.ignoredNames = ignored
   }
 
   static func isSafe(_ path: String) -> Bool {
@@ -312,7 +324,7 @@ struct ArchiveCatalog {
       }
   }
 
-  private static func decodeJapanesePath(_ path: String) throws -> String {
+  private static func decodeJapanesePath(_ path: String) -> String? {
     var bytes = Data()
     for scalar in path.unicodeScalars {
       if (0xEF80...0xEFFF).contains(scalar.value) {
@@ -324,12 +336,7 @@ struct ArchiveCatalog {
     let encoding = String.Encoding(
       rawValue: CFStringConvertEncodingToNSStringEncoding(
         CFStringEncoding(CFStringEncodings.dosJapanese.rawValue)))
-    guard
-      let decoded = String(data: bytes, encoding: .utf8) ?? String(data: bytes, encoding: encoding)
-    else {
-      throw ReductionError.message("ZIP内のファイル名の文字コードを判別できません。")
-    }
-    return decoded
+    return String(data: bytes, encoding: .utf8) ?? String(data: bytes, encoding: encoding)
   }
 
   func verifyExtraction(at root: URL) throws {
@@ -594,9 +601,10 @@ struct ArchiveReducer: Sendable {
     defer { try? manager.removeItem(at: outputDirectory) }
     let archive = outputDirectory.appendingPathComponent("result.zip")
     progress(ReductionProgress(message: "アーカイブを確認中"))
-    let catalog = try tool.catalog(source, logs: workspace)
+    let catalog = try tool.catalog(
+      source, logs: workspace, ignoreUndecodableNames: settings.ignoreUndecodableNames)
     progress(ReductionProgress(message: "アーカイブを展開中"))
-    if catalog.usesJapaneseEncoding {
+    if catalog.usesJapaneseEncoding || catalog.ignoredNames > 0 {
       // 文字コードが混在するZIPは、個別に展開して名前を保持する。
       for (path, directory) in catalog.paths where directory {
         try manager.createDirectory(
@@ -693,7 +701,7 @@ struct ArchiveReducer: Sendable {
       original: source, output: output, originalSnapshot: originalSnapshot,
       outputSnapshot: outputSnapshot, originalBytes: (original[.size] as? NSNumber)?.int64Value ?? 0,
       outputBytes: outputBytes, resized: resized, jpegSaved: jpegSaved, unchanged: unchanged,
-      unsupported: unsupported)
+      unsupported: unsupported, ignoredNames: catalog.ignoredNames)
   }
 
   static func publish(_ archive: URL, source: URL, settings: ReductionSettings) throws -> URL {
@@ -758,6 +766,9 @@ final class ReducerModel: ObservableObject {
   @Published var forceJPEG: Bool {
     didSet { defaults.set(forceJPEG, forKey: "forceJPEG") }
   }
+  @Published var ignoreUndecodableNames: Bool {
+    didSet { defaults.set(ignoreUndecodableNames, forKey: "ignoreUndecodableNames") }
+  }
   @Published var jobs: [ReductionJob] = []
   @Published var notice: String?
   private let defaults: UserDefaults
@@ -772,11 +783,15 @@ final class ReducerModel: ObservableObject {
     qualityText = String((1...100).contains(quality) ? quality : 85)
     forceJPEG =
       defaults.object(forKey: "forceJPEG") == nil ? true : defaults.bool(forKey: "forceJPEG")
+    ignoreUndecodableNames = defaults.object(forKey: "ignoreUndecodableNames") == nil
+      ? true : defaults.bool(forKey: "ignoreUndecodableNames")
   }
 
   var settings: ReductionSettings? {
     guard let edge = Int(longEdgeText), let quality = Int(qualityText) else { return nil }
-    let settings = ReductionSettings(longEdge: edge, jpegQuality: quality, forceJPEG: forceJPEG)
+    let settings = ReductionSettings(
+      longEdge: edge, jpegQuality: quality, forceJPEG: forceJPEG,
+      ignoreUndecodableNames: ignoreUndecodableNames)
     return settings.isValid ? settings : nil
   }
   var hasActiveJobs: Bool { jobs.contains { $0.state.isActive } }
@@ -996,6 +1011,9 @@ struct ContentView: View {
             Text("/ 100").foregroundStyle(.secondary)
           }
           Toggle("画像を強制的にJPEGで保存する", isOn: $model.forceJPEG)
+          Toggle("ファイル名の文字コードを判別できないアイテムを無視する", isOn: $model.ignoreUndecodableNames)
+          Text("無視したアイテムは出力ZIPに含まれません。")
+            .font(.caption).foregroundStyle(.secondary)
           HStack {
             Text("プリセット")
             Button("容量優先 70") { model.qualityText = "70" }
@@ -1112,6 +1130,10 @@ struct JobView: View {
           "縮小 \(result.resized)枚 ／ JPEG保存 \(result.jpegSaved)枚 ／ 上限以下で維持 \(result.unchanged)枚 ／ 対象外のため維持 \(result.unsupported)枚"
         )
         .font(.caption).foregroundStyle(.secondary)
+        if result.ignoredNames > 0 {
+          Text("文字コードを判別できず除外したアイテム：\(result.ignoredNames)件")
+            .font(.caption).foregroundStyle(.orange)
+        }
         HStack {
           Text(result.output.lastPathComponent).lineLimit(1).truncationMode(.middle).textSelection(
             .enabled)
