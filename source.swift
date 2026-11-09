@@ -827,8 +827,8 @@ final class ReducerModel: ObservableObject {
   }
 
   func deleteOriginals(
-    _ ids: Set<UUID>, trash: (URL) throws -> Void = { url in
-      _ = try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+    _ ids: Set<UUID>, remove: (URL) throws -> Void = { url in
+      try FileManager.default.removeItem(at: url)
     }
   ) {
     var errors: [String] = []
@@ -846,7 +846,7 @@ final class ReducerModel: ObservableObject {
         guard try FileSnapshot(result.output) == result.outputSnapshot else {
           throw ReductionError.message("削減済みファイルが処理後に変更されました。")
         }
-        try trash(result.original)
+        try remove(result.original)
         for index in jobs.indices where jobs[index].result?.original.path == result.original.path {
           jobs[index].originalDeleted = true
         }
@@ -854,7 +854,7 @@ final class ReducerModel: ObservableObject {
         errors.append("\(result.original.lastPathComponent)：\(error.localizedDescription)")
       }
     }
-    notice = errors.isEmpty ? nil : "元ファイルをゴミ箱へ移動できませんでした：\n" + errors.joined(separator: "\n")
+    notice = errors.isEmpty ? nil : "元ファイルを削除できませんでした：\n" + errors.joined(separator: "\n")
   }
 
   func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -1039,7 +1039,7 @@ struct ContentView: View {
           let candidates = model.deletableOriginals
           deletionRequest = OriginalDeletionRequest(
             ids: Set(candidates.map(\.id)),
-            message: "完了した元ファイル\(candidates.count)件をゴミ箱へ移動します。削減済みファイルは残ります。")
+            message: "完了した元ファイル\(candidates.count)件を完全に削除します。ゴミ箱には移動せず、元に戻せません。削減済みファイルは残ります。")
         }
         .foregroundColor(.red)
         .disabled(model.deletableOriginals.isEmpty)
@@ -1056,7 +1056,7 @@ struct ContentView: View {
               deleteOriginal: {
                 deletionRequest = OriginalDeletionRequest(
                   ids: [job.id],
-                  message: "「\(job.input.lastPathComponent)」をゴミ箱へ移動します。削減済みファイルは残ります。")
+                  message: "「\(job.input.lastPathComponent)」を完全に削除します。ゴミ箱には移動せず、元に戻せません。削減済みファイルは残ります。")
               })
           }
           if model.jobs.isEmpty {
@@ -1070,7 +1070,7 @@ struct ContentView: View {
     .alert(item: $deletionRequest) { request in
       Alert(
         title: Text("元ファイルを削除しますか？"), message: Text(request.message),
-        primaryButton: .destructive(Text("ゴミ箱へ移動")) { model.deleteOriginals(request.ids) },
+        primaryButton: .destructive(Text("完全に削除")) { model.deleteOriginals(request.ids) },
         secondaryButton: .cancel(Text("キャンセル")))
     }
     .onDrop(of: [UTType.fileURL.identifier], isTargeted: $dropTargeted, perform: model.acceptDrop)
@@ -1106,7 +1106,7 @@ struct JobView: View {
       }
       if let error = job.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
       if let result = job.result {
-        if job.originalDeleted { Text("元ファイルをゴミ箱へ移動済み").font(.caption).foregroundStyle(.secondary) }
+        if job.originalDeleted { Text("元ファイルを削除済み").font(.caption).foregroundStyle(.secondary) }
         Text(sizeDescription(result)).font(.callout)
         Text(
           "縮小 \(result.resized)枚 ／ JPEG保存 \(result.jpegSaved)枚 ／ 上限以下で維持 \(result.unchanged)枚 ／ 対象外のため維持 \(result.unsupported)枚"

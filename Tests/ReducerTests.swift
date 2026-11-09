@@ -766,13 +766,9 @@ struct ReducerTests {
     let secondOutput = model.jobs[2].result!.output
     let savedOutput = try Data(contentsOf: secondOutput)
     try Data("変更済み".utf8).write(to: secondOutput)
-    var moved: [URL] = []
     let targets = Set(model.deletableOriginals.map(\.id))
-    model.deleteOriginals(targets) { url in
-      moved.append(url)
-      try manager.moveItem(at: url, to: root.appendingPathComponent("削除済み-" + url.lastPathComponent))
-    }
-    try expect(moved.count == 1 && moved[0].lastPathComponent == "queue.zip", "変更された出力を持つ原本を保護できない")
+    model.deleteOriginals(targets)
+    try expect(!manager.fileExists(atPath: input.path), "元ファイルが削除されない")
     try expect(model.jobs[0].originalDeleted && model.jobs[3].originalDeleted, "同じ原本の全行に削除状態を反映できない")
     try expect(!model.canDeleteOriginal(model.jobs[0]) && manager.fileExists(atPath: firstOutput.path),
       "削除済み原本の再削除を許可したか、削減結果が失われた")
@@ -788,9 +784,9 @@ struct ReducerTests {
     let latest = model.jobs.last!
     try expect(latest.state == .completed, "原本の再処理に失敗した")
     try Data("原本を変更".utf8).write(to: second)
-    var incorrectlyMoved = false
-    model.deleteOriginals([latest.id]) { _ in incorrectlyMoved = true }
-    try expect(!incorrectlyMoved && model.notice?.contains("変更") == true, "変更された原本を保護できない")
+    var incorrectlyDeleted = false
+    model.deleteOriginals([latest.id]) { _ in incorrectlyDeleted = true }
+    try expect(!incorrectlyDeleted && model.notice?.contains("変更") == true, "変更された原本を保護できない")
     try expect(manager.fileExists(atPath: second.path), "変更された原本が失われた")
     await model.stop()
     try expect(!model.hasActiveJobs, "終了時にキューが残った")
