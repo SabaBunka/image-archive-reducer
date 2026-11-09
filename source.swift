@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 struct ReductionSettings: Sendable {
   let longEdge: Int
   let jpegQuality: Int
+  var forceJPEG = true
   var isValid: Bool { (1...100_000).contains(longEdge) && (1...100).contains(jpegQuality) }
 }
 
@@ -21,6 +22,7 @@ struct ReductionResult: Sendable {
   let originalBytes: Int64
   let outputBytes: Int64
   let resized: Int
+  let jpegSaved: Int
   let unchanged: Int
   let unsupported: Int
 }
@@ -367,9 +369,15 @@ struct ArchiveCatalog {
 }
 
 enum ImageReducer {
-  enum Outcome { case resized, unchanged, unsupported, notImage }
+  enum Outcome: Equatable {
+    case processed(resized: Bool, jpegSaved: Bool, output: URL)
+    case unchanged, unsupported, notImage
+  }
 
-  static func reduce(_ url: URL, settings: ReductionSettings, temporaryDirectory: URL) throws
+  static func reduce(
+    _ url: URL, settings: ReductionSettings, temporaryDirectory: URL,
+    occupiedPaths: Set<String> = []
+  ) throws
     -> Outcome
   {
     try Task.checkCancellation()
@@ -404,26 +412,32 @@ enum ImageReducer {
     else {
       throw ReductionError.message("画像の寸法を読み取れません：\(url.lastPathComponent)")
     }
-    guard max(width, height) > settings.longEdge else { return .unchanged }
+    let needsResize = max(width, height) > settings.longEdge
+    guard needsResize || settings.forceJPEG else { return .unchanged }
+    let outputType = settings.forceJPEG ? UTType.jpeg.identifier as CFString : type
+    let outputURL =
+      settings.forceJPEG ? try jpegOutputURL(for: url, occupiedPaths: occupiedPaths) : url
     let writableTypes = CGImageDestinationCopyTypeIdentifiers() as! [String]
-    guard writableTypes.contains(type as String) else { return .unsupported }
+    guard writableTypes.contains(outputType as String) else { return .unsupported }
     guard
       let image = CGImageSourceCreateThumbnailAtIndex(
         source, 0,
         [
           kCGImageSourceCreateThumbnailFromImageAlways: true,
           kCGImageSourceCreateThumbnailWithTransform: true,
-          kCGImageSourceThumbnailMaxPixelSize: settings.longEdge,
+          kCGImageSourceThumbnailMaxPixelSize: min(settings.longEdge, max(width, height)),
           kCGImageSourceShouldCacheImmediately: true,
         ] as CFDictionary), max(image.width, image.height) <= settings.longEdge
     else {
       throw ReductionError.message("画像を縮小できません：\(url.lastPathComponent)")
     }
+    let outputImage = settings.forceJPEG ? try jpegPixels(image) : image
     try Task.checkCancellation()
     let temporary = temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: temporary) }
-    guard let destination = CGImageDestinationCreateWithURL(temporary as CFURL, type, 1, nil) else {
-      throw ReductionError.message("元の画像形式で保存できません：\(url.lastPathComponent)")
+    guard let destination = CGImageDestinationCreateWithURL(temporary as CFURL, outputType, 1, nil)
+    else {
+      throw ReductionError.message("指定した画像形式で保存できません：\(url.lastPathComponent)")
     }
     // 色情報などを引き継ぎ、向きと寸法は実際に保存する画素に合わせる。
     var outputProperties = properties
@@ -438,14 +452,20 @@ enum ImageReducer {
     var tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
     tiff[kCGImagePropertyTIFFOrientation] = 1
     outputProperties[kCGImagePropertyTIFFDictionary] = tiff
-    if type as String == UTType.jpeg.identifier {
+    if outputType as String == UTType.jpeg.identifier {
       outputProperties[kCGImageDestinationLossyCompressionQuality] =
         Double(settings.jpegQuality) / 100
     }
-    CGImageDestinationAddImage(destination, image, outputProperties as CFDictionary)
+    if settings.forceJPEG {
+      outputProperties[kCGImagePropertyColorModel] = kCGImagePropertyColorModelRGB
+      outputProperties[kCGImagePropertyHasAlpha] = false
+      outputProperties[kCGImagePropertyDepth] = 8
+      outputProperties.removeValue(forKey: kCGImagePropertyProfileName)
+    }
+    CGImageDestinationAddImage(destination, outputImage, outputProperties as CFDictionary)
     guard CGImageDestinationFinalize(destination),
       let saved = CGImageSourceCreateWithURL(temporary as CFURL, nil),
-      CGImageSourceGetType(saved) == type,
+      CGImageSourceGetType(saved) == outputType,
       let savedProperties = CGImageSourceCopyPropertiesAtIndex(saved, 0, nil) as? [CFString: Any],
       savedProperties[kCGImagePropertyPixelWidth] as? Int == image.width,
       savedProperties[kCGImagePropertyPixelHeight] as? Int == image.height
@@ -455,13 +475,61 @@ enum ImageReducer {
     try Task.checkCancellation()
     let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
     // 一時展開した画像だけを置き換え、入力アーカイブは変更しない。
-    guard Darwin.rename(temporary.path, url.path) == 0 else {
-      throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    if outputURL == url {
+      guard Darwin.rename(temporary.path, url.path) == 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+      }
+    } else {
+      try FileManager.default.moveItem(at: temporary, to: outputURL)
+      try FileManager.default.removeItem(at: url)
     }
     if let date = attributes[.modificationDate] {
-      try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+      try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: outputURL.path)
     }
-    return .resized
+    return .processed(
+      resized: needsResize, jpegSaved: outputType as String == UTType.jpeg.identifier,
+      output: outputURL)
+  }
+
+  static func collisionKey(_ url: URL) -> String {
+    url.path.folding(options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+  }
+
+  private static func jpegOutputURL(for source: URL, occupiedPaths: Set<String>) throws -> URL {
+    if ["jpg", "jpeg"].contains(source.pathExtension.lowercased()) { return source }
+    let base = source.deletingPathExtension().lastPathComponent
+    let parent = source.deletingLastPathComponent()
+    for number in 0...100_000 {
+      try Task.checkCancellation()
+      let suffix = number == 0 ? "" : " (\(number))"
+      let candidate = parent.appendingPathComponent(base + suffix + ".jpg")
+      if !occupiedPaths.contains(collisionKey(candidate)),
+        !FileManager.default.fileExists(atPath: candidate.path)
+      {
+        return candidate
+      }
+    }
+    throw ReductionError.message("JPEG保存名の連番が上限に達しました：\(source.lastPathComponent)")
+  }
+
+  private static func jpegPixels(_ image: CGImage) throws -> CGImage {
+    let colorSpace =
+      image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil }
+      ?? CGColorSpace(name: CGColorSpace.sRGB)!
+    guard
+      let context = CGContext(
+        data: nil, width: image.width, height: image.height,
+        bitsPerComponent: 8, bytesPerRow: 0, space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    else { throw ReductionError.message("JPEG用の画像を準備できません。") }
+    let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+    context.setFillColor(CGColor(gray: 1, alpha: 1))
+    context.fill(bounds)
+    context.draw(image, in: bounds)
+    guard let output = context.makeImage() else {
+      throw ReductionError.message("JPEG用の画像を準備できません。")
+    }
+    return output
   }
 }
 
@@ -529,9 +597,13 @@ struct ArchiveReducer: Sendable {
     }
     try catalog.verifyExtraction(at: staging)
     var resized = 0
+    var jpegSaved = 0
     var unchanged = 0
     var unsupported = 0
     let files = catalog.files
+    var expectedPaths = catalog.paths
+    var occupiedPaths = Set(
+      expectedPaths.keys.map { ImageReducer.collisionKey(staging.appendingPathComponent($0)) })
     for (index, entry) in files.enumerated() {
       try Task.checkCancellation()
       progress(
@@ -541,10 +613,23 @@ struct ArchiveReducer: Sendable {
       let outcome = try autoreleasepool {
         try ImageReducer.reduce(
           staging.appendingPathComponent(entry.path), settings: settings,
-          temporaryDirectory: workspace)
+          temporaryDirectory: workspace, occupiedPaths: occupiedPaths)
       }
       switch outcome {
-      case .resized: resized += 1
+      case .processed(let didResize, let didSaveJPEG, let output):
+        if didResize { resized += 1 }
+        if didSaveJPEG { jpegSaved += 1 }
+        let outputPath = (entry.path as NSString).deletingLastPathComponent
+        let relative =
+          outputPath.isEmpty
+          ? output.lastPathComponent : outputPath + "/" + output.lastPathComponent
+        if relative != entry.path {
+          expectedPaths.removeValue(forKey: entry.path)
+          expectedPaths[relative] = false
+          occupiedPaths.remove(
+            ImageReducer.collisionKey(staging.appendingPathComponent(entry.path)))
+          occupiedPaths.insert(ImageReducer.collisionKey(output))
+        }
       case .unchanged: unchanged += 1
       case .unsupported: unsupported += 1
       case .notImage: break
@@ -556,7 +641,7 @@ struct ArchiveReducer: Sendable {
       in: staging, logDirectory: workspace)
     progress(ReductionProgress(message: "ZIPの内容を検証中"))
     let outputCatalog = try tool.catalog(archive, logs: workspace)
-    guard outputCatalog.paths == catalog.paths else {
+    guard outputCatalog.paths == expectedPaths else {
       throw ReductionError.message("ZIP作成後のファイル名・フォルダ構造が一致しません。保存を中止しました。")
     }
     for entry in outputCatalog.files {
@@ -582,7 +667,8 @@ struct ArchiveReducer: Sendable {
     let output = try Self.publish(archive, beside: source, longEdge: settings.longEdge)
     return ReductionResult(
       output: output, originalBytes: (original[.size] as? NSNumber)?.int64Value ?? 0,
-      outputBytes: outputBytes, resized: resized, unchanged: unchanged, unsupported: unsupported)
+      outputBytes: outputBytes, resized: resized, jpegSaved: jpegSaved, unchanged: unchanged,
+      unsupported: unsupported)
   }
 
   static func publish(_ archive: URL, beside source: URL, longEdge: Int) throws -> URL {
@@ -639,6 +725,9 @@ final class ReducerModel: ObservableObject {
       }
     }
   }
+  @Published var forceJPEG: Bool {
+    didSet { defaults.set(forceJPEG, forKey: "forceJPEG") }
+  }
   @Published var jobs: [ReductionJob] = []
   @Published var notice: String?
   private let defaults: UserDefaults
@@ -651,11 +740,13 @@ final class ReducerModel: ObservableObject {
     let quality = defaults.integer(forKey: "jpegQuality")
     longEdgeText = String((1...100_000).contains(edge) ? edge : 2000)
     qualityText = String((1...100).contains(quality) ? quality : 85)
+    forceJPEG =
+      defaults.object(forKey: "forceJPEG") == nil ? true : defaults.bool(forKey: "forceJPEG")
   }
 
   var settings: ReductionSettings? {
     guard let edge = Int(longEdgeText), let quality = Int(qualityText) else { return nil }
-    let settings = ReductionSettings(longEdge: edge, jpegQuality: quality)
+    let settings = ReductionSettings(longEdge: edge, jpegQuality: quality, forceJPEG: forceJPEG)
     return settings.isValid ? settings : nil
   }
   var hasActiveJobs: Bool { jobs.contains { $0.state.isActive } }
@@ -818,14 +909,19 @@ struct ContentView: View {
               .accessibilityLabel("JPEG品質の数値")
             Text("/ 100").foregroundStyle(.secondary)
           }
+          Toggle("画像を強制的にJPEGで保存する", isOn: $model.forceJPEG)
           HStack {
             Text("プリセット")
             Button("容量優先 70") { model.qualityText = "70" }
             Button("標準 85") { model.qualityText = "85" }
             Button("画質優先 95") { model.qualityText = "95" }
           }
-          Text("品質は縮小するJPEGにのみ適用します。上限以下の画像は再保存しません。")
-            .font(.caption).foregroundStyle(.secondary)
+          Text(
+            model.forceJPEG
+              ? "上限以下の画像も設定品質でJPEG保存します。透過は白背景、JPEG以外の拡張子は.jpgになります。"
+              : "元の画像形式を維持します。品質は縮小するJPEGにのみ適用し、上限以下は再保存しません。"
+          )
+          .font(.caption).foregroundStyle(.secondary)
           if model.settings == nil {
             Text("長辺：1〜100000px ／ JPEG品質：1〜100（整数）")
               .font(.caption).foregroundStyle(.red)
@@ -844,7 +940,7 @@ struct ContentView: View {
         RoundedRectangle(cornerRadius: 10).strokeBorder(
           dropTargeted ? Color.accentColor : Color.secondary.opacity(0.4),
           style: StrokeStyle(lineWidth: 2, dash: [6])))
-      Text("画像形式・内部の名前・フォルダ構造を維持します。アニメーション・複数ページ・処理非対応の画像は、そのまま収録します。")
+      Text("フォルダ構造を維持します。JPEG保存時は画像の拡張子を変更します。アニメーション・複数ページ・処理非対応の画像は、そのまま収録します。")
         .font(.caption).foregroundStyle(.secondary)
       if let notice = model.notice {
         Text(notice).font(.callout).foregroundStyle(.red).textSelection(.enabled)
@@ -882,8 +978,10 @@ struct JobView: View {
         Spacer()
         if job.state == .queued || job.state == .running { Button("キャンセル", action: cancel) }
       }
-      Text("長辺 \(job.settings.longEdge)px ／ JPEG品質 \(job.settings.jpegQuality)")
-        .font(.caption).foregroundStyle(.secondary)
+      Text(
+        "長辺 \(job.settings.longEdge)px ／ JPEG品質 \(job.settings.jpegQuality) ／ \(job.settings.forceJPEG ? "JPEGで保存" : "元の形式を維持")"
+      )
+      .font(.caption).foregroundStyle(.secondary)
       Text(job.progress.message).font(.callout).lineLimit(2)
       if job.state == .running {
         if let fraction = job.progress.fraction {
@@ -895,8 +993,10 @@ struct JobView: View {
       if let error = job.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
       if let result = job.result {
         Text(sizeDescription(result)).font(.callout)
-        Text("縮小 \(result.resized)枚 ／ 上限以下 \(result.unchanged)枚 ／ 対象外のため維持 \(result.unsupported)枚")
-          .font(.caption).foregroundStyle(.secondary)
+        Text(
+          "縮小 \(result.resized)枚 ／ JPEG保存 \(result.jpegSaved)枚 ／ 上限以下で維持 \(result.unchanged)枚 ／ 対象外のため維持 \(result.unsupported)枚"
+        )
+        .font(.caption).foregroundStyle(.secondary)
         HStack {
           Text(result.output.lastPathComponent).lineLimit(1).truncationMode(.middle).textSelection(
             .enabled)

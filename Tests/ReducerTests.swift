@@ -13,16 +13,19 @@ func expect(_ condition: @autoclosure () throws -> Bool, _ message: String) thro
 
 // テストでは実際の環境設定ファイルへ書き込まない。
 final class MemoryDefaults: UserDefaults, @unchecked Sendable {
-  private var values: [String: Int] = [:]
-  override func integer(forKey defaultName: String) -> Int { values[defaultName] ?? 0 }
+  private var values: [String: Any] = [:]
+  override func integer(forKey defaultName: String) -> Int { values[defaultName] as? Int ?? 0 }
+  override func bool(forKey defaultName: String) -> Bool { values[defaultName] as? Bool ?? false }
+  override func object(forKey defaultName: String) -> Any? { values[defaultName] }
   override func set(_ value: Int, forKey defaultName: String) { values[defaultName] = value }
+  override func set(_ value: Bool, forKey defaultName: String) { values[defaultName] = value }
 }
 
 @main
 struct ReducerTests {
   static let manager = FileManager.default
   static let tool = ArchiveTool.bundled
-  static let settings = ReductionSettings(longEdge: 200, jpegQuality: 85)
+  static let settings = ReductionSettings(longEdge: 200, jpegQuality: 85, forceJPEG: false)
 
   static func root() throws -> URL {
     let url = manager.temporaryDirectory.appendingPathComponent("ReducerTests-" + UUID().uuidString)
@@ -259,9 +262,11 @@ struct ReducerTests {
     try manager.copyItem(at: original, to: low)
     try manager.copyItem(at: original, to: high)
     _ = try ImageReducer.reduce(
-      low, settings: ReductionSettings(longEdge: 300, jpegQuality: 10), temporaryDirectory: root)
+      low, settings: ReductionSettings(longEdge: 300, jpegQuality: 10, forceJPEG: false),
+      temporaryDirectory: root)
     _ = try ImageReducer.reduce(
-      high, settings: ReductionSettings(longEdge: 300, jpegQuality: 95), temporaryDirectory: root)
+      high, settings: ReductionSettings(longEdge: 300, jpegQuality: 95, forceJPEG: false),
+      temporaryDirectory: root)
     let lowData = try Data(contentsOf: low)
     let highData = try Data(contentsOf: high)
     try expect(lowData != highData && lowData.count < highData.count, "JPEG品質が反映されない")
@@ -270,11 +275,145 @@ struct ReducerTests {
     try image(pngLow, width: 400, height: 200, type: .png)
     try manager.copyItem(at: pngLow, to: pngHigh)
     _ = try ImageReducer.reduce(
-      pngLow, settings: ReductionSettings(longEdge: 200, jpegQuality: 10), temporaryDirectory: root)
+      pngLow, settings: ReductionSettings(longEdge: 200, jpegQuality: 10, forceJPEG: false),
+      temporaryDirectory: root)
     _ = try ImageReducer.reduce(
-      pngHigh, settings: ReductionSettings(longEdge: 200, jpegQuality: 95), temporaryDirectory: root
+      pngHigh, settings: ReductionSettings(longEdge: 200, jpegQuality: 95, forceJPEG: false),
+      temporaryDirectory: root
     )
     try expect(try Data(contentsOf: pngLow) == Data(contentsOf: pngHigh), "JPEG品質がPNGへ影響した")
+  }
+
+  static func testForcedJPEG(in parent: URL? = nil) throws {
+    let root: URL
+    if let parent {
+      root = parent.appendingPathComponent("ImageArchiveReducer-JPEGTests-" + UUID().uuidString)
+      try manager.createDirectory(at: root, withIntermediateDirectories: false)
+    } else {
+      root = try Self.root()
+    }
+    defer { try? manager.removeItem(at: root) }
+    let local = try Self.root()
+    defer { try? manager.removeItem(at: local) }
+    let files = local.appendingPathComponent("input")
+    try manager.createDirectory(
+      at: files.appendingPathComponent("日本語/空フォルダ"), withIntermediateDirectories: true)
+    try image(files.appendingPathComponent("日本語/file.jpg"), width: 120, height: 80, type: .jpeg)
+    try image(files.appendingPathComponent("日本語/file.png"), width: 600, height: 400, type: .png)
+    try image(files.appendingPathComponent("日本語/file.bmp"), width: 90, height: 50, type: .bmp)
+    try image(files.appendingPathComponent("日本語/file.tiff"), width: 30, height: 60, type: .tiff)
+    try image(files.appendingPathComponent("日本語/既存.JPEG"), width: 80, height: 60, type: .jpeg)
+    try image(
+      files.appendingPathComponent("アニメ.gif"), width: 300, height: 200, type: .gif, count: 2)
+    try image(
+      files.appendingPathComponent("複数.tiff"), width: 300, height: 200, type: .tiff, count: 2)
+    let context = CGContext(
+      data: nil, width: 64, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    context.clear(CGRect(x: 0, y: 0, width: 64, height: 32))
+    let transparent = CGImageDestinationCreateWithURL(
+      files.appendingPathComponent("透明.png") as CFURL, UTType.png.identifier as CFString, 1, nil)!
+    CGImageDestinationAddImage(transparent, context.makeImage()!, nil)
+    try expect(CGImageDestinationFinalize(transparent), "透過画像を作成できない")
+    try Data("同梱データ".utf8).write(to: files.appendingPathComponent("説明.txt"))
+    let input = root.appendingPathComponent("JPEG変換.zip")
+    try archive(files, at: input, type: "zip", logs: local)
+    let original = try Data(contentsOf: input)
+    let result = try ArchiveReducer().reduce(
+      input, settings: ReductionSettings(longEdge: 200, jpegQuality: 85)
+    ) { _ in }
+    try expect(
+      result.resized == 1 && result.jpegSaved == 6 && result.unchanged == 0
+        && result.unsupported == 2, "JPEG保存時の処理件数が不正")
+    try expect(try Data(contentsOf: input) == original, "JPEG保存で元アーカイブが変化した")
+    let output = local.appendingPathComponent("output")
+    _ = try tool.run(["x", "-o" + output.path, "--", result.output.path], logDirectory: local)
+    let jpegPaths = [
+      "日本語/file.jpg", "日本語/file (1).jpg", "日本語/file (2).jpg", "日本語/file (3).jpg", "日本語/既存.JPEG",
+      "透明.jpg",
+    ]
+    let manifest = try tool.catalog(result.output, logs: local)
+    try expect(
+      Set(manifest.files.map(\.path)) == Set(jpegPaths + ["アニメ.gif", "複数.tiff", "説明.txt"]),
+      "JPEG変換後の名前・連番が不正")
+    for path in jpegPaths {
+      let p = try properties(output.appendingPathComponent(path))
+      try expect(p.0 == UTType.jpeg.identifier && max(p.1, p.2) <= 200, "JPEG形式または長辺が不正：\(path)")
+    }
+    let small = try properties(output.appendingPathComponent("日本語/file.jpg"))
+    try expect(small.1 == 120 && small.2 == 80, "上限以下のJPEGを拡大した")
+    try expect(
+      try Data(contentsOf: output.appendingPathComponent("日本語/file.jpg"))
+        != Data(contentsOf: files.appendingPathComponent("日本語/file.jpg")), "上限以下のJPEGを再エンコードしていない")
+    var numberedSizes = Set<String>()
+    for number in 1...3 {
+      let p = try properties(output.appendingPathComponent("日本語/file (\(number)).jpg"))
+      numberedSizes.insert("\(p.1)x\(p.2)")
+    }
+    try expect(numberedSizes == ["200x133", "90x50", "30x60"], "連番JPEGの欠落、上書き、拡大がある")
+    for path in ["アニメ.gif", "複数.tiff", "説明.txt"] {
+      try expect(
+        try Data(contentsOf: output.appendingPathComponent(path))
+          == Data(contentsOf: files.appendingPathComponent(path)), "維持対象が変化した：\(path)")
+    }
+    let white = try properties(output.appendingPathComponent("透明.jpg"))
+    try expect(white.1 == 64 && white.2 == 32, "透過画像の寸法が変化した")
+    let decoded = CGImageSourceCreateImageAtIndex(
+      CGImageSourceCreateWithURL(output.appendingPathComponent("透明.jpg") as CFURL, nil)!, 0, nil)!
+    var pixels = [UInt8](repeating: 0, count: 64 * 32 * 4)
+    pixels.withUnsafeMutableBytes { bytes in
+      let rgb = CGContext(
+        data: bytes.baseAddress, width: 64, height: 32, bitsPerComponent: 8, bytesPerRow: 64 * 4,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)!
+      rgb.draw(decoded, in: CGRect(x: 0, y: 0, width: 64, height: 32))
+    }
+    try expect(pixels[0] >= 250 && pixels[1] >= 250 && pixels[2] >= 250, "透過部分が白背景にならない")
+    try expect(
+      manager.fileExists(atPath: output.appendingPathComponent("日本語/空フォルダ").path),
+      "JPEG保存で空フォルダが失われた")
+  }
+
+  static func testForcedJPEGQualityAndNames() throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let low = root.appendingPathComponent("low.png")
+    let high = root.appendingPathComponent("high.png")
+    try image(low, width: 400, height: 200, type: .png)
+    try manager.copyItem(at: low, to: high)
+    _ = try ImageReducer.reduce(
+      low, settings: ReductionSettings(longEdge: 1000, jpegQuality: 10), temporaryDirectory: root)
+    _ = try ImageReducer.reduce(
+      high, settings: ReductionSettings(longEdge: 1000, jpegQuality: 95), temporaryDirectory: root)
+    let lowData = try Data(contentsOf: root.appendingPathComponent("low.jpg"))
+    let highData = try Data(contentsOf: root.appendingPathComponent("high.jpg"))
+    try expect(lowData.count < highData.count, "上限以下のPNGのJPEG品質が反映されない")
+    let source = root.appendingPathComponent("case.png")
+    let existing = root.appendingPathComponent("Case.JPG")
+    let existingNumber = root.appendingPathComponent("case (1).JPG")
+    let existingDirectory = root.appendingPathComponent("case (2).jpg")
+    try image(source, width: 100, height: 50, type: .png)
+    try image(existing, width: 80, height: 40, type: .jpeg)
+    try manager.copyItem(at: existing, to: existingNumber)
+    try manager.createDirectory(at: existingDirectory, withIntermediateDirectories: false)
+    let original = try Data(contentsOf: existing)
+    let occupied = Set(
+      [source, existing, existingNumber, existingDirectory].map(ImageReducer.collisionKey))
+    let result = try ImageReducer.reduce(
+      source, settings: ReductionSettings(longEdge: 200, jpegQuality: 85), temporaryDirectory: root,
+      occupiedPaths: occupied)
+    try expect(
+      result
+        == .processed(
+          resized: false, jpegSaved: true, output: root.appendingPathComponent("case (3).jpg")),
+      "大小文字・既存連番・フォルダを避けられない")
+    try expect(
+      try Data(contentsOf: existing) == original && Data(contentsOf: existingNumber) == original,
+      "名前衝突で既存JPEGを上書きした")
+    try expect(
+      try existingDirectory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true,
+      "名前衝突で既存フォルダを上書きした")
   }
 
   static func testOtherImagesAndSourceChange() throws {
@@ -551,11 +690,16 @@ struct ReducerTests {
     let defaults = MemoryDefaults()
     let model = ReducerModel(defaults: defaults)
     try expect(model.settings?.longEdge == 2000 && model.settings?.jpegQuality == 85, "設定の初期値が不正")
+    try expect(model.forceJPEG && model.settings?.forceJPEG == true, "JPEG保存の初期値がオンにならない")
     model.longEdgeText = "1500"
     model.qualitySlider = 70
+    model.forceJPEG = false
     let restored = ReducerModel(defaults: defaults)
     try expect(
       restored.settings?.longEdge == 1500 && restored.settings?.jpegQuality == 70, "設定を復元できない")
+    try expect(!restored.forceJPEG && restored.settings?.forceJPEG == false, "JPEG保存のオフを復元できない")
+    model.forceJPEG = true
+    try expect(ReducerModel(defaults: defaults).forceJPEG, "JPEG保存のオンを復元できない")
     model.qualityText = "101"
     try expect(model.settings == nil, "無効な品質を受け入れた")
     model.qualityText = "85"
@@ -574,7 +718,9 @@ struct ReducerTests {
     model.enqueue([input, second, input])
     try expect(model.jobs.count == 2, "処理中の同一ファイルを重複追加した")
     model.qualityText = "95"
+    model.forceJPEG = false
     try expect(model.jobs.allSatisfy { $0.settings.jpegQuality == 85 }, "追加後に設定が変化した")
+    try expect(model.jobs.allSatisfy { $0.settings.forceJPEG }, "追加後にJPEG保存の設定が変化した")
     model.cancel(model.jobs[1].id)
     for _ in 0..<1000 {
       if !model.hasActiveJobs { break }
@@ -589,12 +735,14 @@ struct ReducerTests {
     let provider = NSItemProvider(item: second as NSURL, typeIdentifier: UTType.fileURL.identifier)
     try expect(model.acceptDrop([provider]), "ファイルURLのドロップを受け付けない")
     model.longEdgeText = "300"
+    model.forceJPEG = true
     for _ in 0..<1000 {
       if model.jobs.count == 3 && !model.hasActiveJobs { break }
       try await Task.sleep(for: .milliseconds(10))
     }
     try expect(model.jobs.count == 3 && model.jobs[2].state == .completed, "ドロップからの処理が完了しない")
     try expect(model.jobs[2].settings.longEdge == 200, "ドロップ後の設定変更が処理へ影響した")
+    try expect(!model.jobs[2].settings.forceJPEG, "ドロップ後にJPEG保存の設定が変化した")
     model.enqueue([input, second])
     await model.stop()
     try expect(!model.hasActiveJobs, "終了時にキューが残った")
@@ -606,6 +754,9 @@ struct ReducerTests {
       print("成功：ZIP・7z・TARの縮小、内部名・構造・データ維持、連番")
       try testQuality()
       print("成功：JPEG品質の適用、PNGへの非適用")
+      try testForcedJPEG()
+      try testForcedJPEGQualityAndNames()
+      print("成功：強制JPEG保存、上限以下の再保存、透過の白背景、品質、名前衝突時の連番")
       try testOtherImagesAndSourceChange()
       print("成功：GIF・TIFF・BMPの縮小、非対応画像と空ZIPの維持、入力の変更検出")
       try testPublicationProtectsExistingItems()
@@ -624,6 +775,7 @@ struct ReducerTests {
       print("成功：設定保存・復元、入力検証、キュー、設定の固定")
       if let directory = ProcessInfo.processInfo.environment["REDUCER_TEST_DIRECTORY"] {
         try testExternalDirectory(URL(fileURLWithPath: directory, isDirectory: true))
+        try testForcedJPEG(in: URL(fileURLWithPath: directory, isDirectory: true))
         print("成功：指定フォルダでZIP・7z・TARを各2回変換、元ファイルと既存項目の保護、内部構造・縮小画像の検証")
       }
     } catch {
