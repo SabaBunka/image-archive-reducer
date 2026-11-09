@@ -757,7 +757,41 @@ struct ReducerTests {
     try expect(model.jobs[3].result?.output.lastPathComponent == "queue_250px_q75_元形式.zip",
       "再削減の保存名が不正")
     try expect(manager.fileExists(atPath: model.jobs[0].result!.output.path), "前回の結果が失われた")
-    model.enqueue([input, second])
+    try expect(model.deletableOriginals.count == 2, "同じ原本が一括削除で重複した")
+    model.enqueue([input])
+    try expect(!model.canDeleteOriginal(model.jobs[0]), "処理待ちの原本を削除可能にした")
+    model.cancel(model.jobs.last!.id)
+    await model.stop()
+    let firstOutput = model.jobs[0].result!.output
+    let secondOutput = model.jobs[2].result!.output
+    let savedOutput = try Data(contentsOf: secondOutput)
+    try Data("変更済み".utf8).write(to: secondOutput)
+    var moved: [URL] = []
+    let targets = Set(model.deletableOriginals.map(\.id))
+    model.deleteOriginals(targets) { url in
+      moved.append(url)
+      try manager.moveItem(at: url, to: root.appendingPathComponent("削除済み-" + url.lastPathComponent))
+    }
+    try expect(moved.count == 1 && moved[0].lastPathComponent == "queue.zip", "変更された出力を持つ原本を保護できない")
+    try expect(model.jobs[0].originalDeleted && model.jobs[3].originalDeleted, "同じ原本の全行に削除状態を反映できない")
+    try expect(!model.canDeleteOriginal(model.jobs[0]) && manager.fileExists(atPath: firstOutput.path),
+      "削除済み原本の再削除を許可したか、削減結果が失われた")
+    try expect(model.notice?.contains("second.zip") == true && manager.fileExists(atPath: second.path),
+      "削除失敗を表示しないか、原本を消した")
+    try savedOutput.write(to: secondOutput)
+    // 結果の再作成後は識別情報が変わるため、処理し直して新しい完了行を作る。
+    model.enqueue([second])
+    for _ in 0..<1000 {
+      if !model.hasActiveJobs { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    let latest = model.jobs.last!
+    try expect(latest.state == .completed, "原本の再処理に失敗した")
+    try Data("原本を変更".utf8).write(to: second)
+    var incorrectlyMoved = false
+    model.deleteOriginals([latest.id]) { _ in incorrectlyMoved = true }
+    try expect(!incorrectlyMoved && model.notice?.contains("変更") == true, "変更された原本を保護できない")
+    try expect(manager.fileExists(atPath: second.path), "変更された原本が失われた")
     await model.stop()
     try expect(!model.hasActiveJobs, "終了時にキューが残った")
   }
@@ -788,7 +822,7 @@ struct ReducerTests {
       try await testCancellation()
       print("成功：処理キャンセルと子プロセスの強制停止")
       try await testModel()
-      print("成功：設定保存・復元、入力検証、キュー、設定の固定")
+      print("成功：設定保存・復元、キュー、再削減、元ファイルの削除対象と変更検出")
       if let directory = ProcessInfo.processInfo.environment["REDUCER_TEST_DIRECTORY"] {
         try testExternalDirectory(URL(fileURLWithPath: directory, isDirectory: true))
         try testForcedJPEG(in: URL(fileURLWithPath: directory, isDirectory: true))

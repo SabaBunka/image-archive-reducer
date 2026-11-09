@@ -17,9 +17,30 @@ struct ReductionProgress: Sendable {
   var fraction: Double? = nil
 }
 
+struct FileSnapshot: Equatable, Sendable {
+  let size: UInt64
+  let modified: Date
+  let number: UInt64?
+
+  init(_ url: URL, attributes: [FileAttributeKey: Any]? = nil) throws {
+    let values = try attributes ?? FileManager.default.attributesOfItem(atPath: url.path)
+    guard values[.type] as? FileAttributeType == .typeRegular,
+      let size = (values[.size] as? NSNumber)?.uint64Value,
+      let modified = values[.modificationDate] as? Date
+    else { throw ReductionError.message("通常のファイルを確認できません：\(url.lastPathComponent)") }
+    self.size = size
+    self.modified = modified
+    let persistent = (try? url.resourceValues(forKeys: [.volumeSupportsPersistentIDsKey])
+      .volumeSupportsPersistentIDs) == true
+    number = persistent ? (values[.systemFileNumber] as? NSNumber)?.uint64Value : nil
+  }
+}
+
 struct ReductionResult: Sendable {
   let original: URL
   let output: URL
+  let originalSnapshot: FileSnapshot
+  let outputSnapshot: FileSnapshot
   let originalBytes: Int64
   let outputBytes: Int64
   let resized: Int
@@ -553,6 +574,7 @@ struct ArchiveReducer: Sendable {
       throw ReductionError.message("通常のアーカイブファイルを指定してください。")
     }
     let original = try manager.attributesOfItem(atPath: source.path)
+    let originalSnapshot = try FileSnapshot(source, attributes: original)
     let comparesFileNumbers =
       (try? source.resourceValues(forKeys: [.volumeSupportsPersistentIDsKey])
         .volumeSupportsPersistentIDs) == true
@@ -664,10 +686,12 @@ struct ArchiveReducer: Sendable {
     }
     let outputBytes =
       (try manager.attributesOfItem(atPath: archive.path)[.size] as? NSNumber)?.int64Value ?? 0
+    let outputSnapshot = try FileSnapshot(archive)
     try Task.checkCancellation()
     let output = try Self.publish(archive, source: source, settings: settings)
     return ReductionResult(
-      original: source, output: output, originalBytes: (original[.size] as? NSNumber)?.int64Value ?? 0,
+      original: source, output: output, originalSnapshot: originalSnapshot,
+      outputSnapshot: outputSnapshot, originalBytes: (original[.size] as? NSNumber)?.int64Value ?? 0,
       outputBytes: outputBytes, resized: resized, jpegSaved: jpegSaved, unchanged: unchanged,
       unsupported: unsupported)
   }
@@ -711,6 +735,7 @@ struct ReductionJob: Identifiable {
   var state = JobState.queued
   var progress = ReductionProgress(message: "待機中")
   var result: ReductionResult?
+  var originalDeleted = false
   var error: String?
 }
 
@@ -784,8 +809,52 @@ final class ReducerModel: ObservableObject {
   }
 
   func retry(_ job: ReductionJob) {
-    guard let result = job.result else { return }
+    guard let result = job.result, !job.originalDeleted else { return }
     enqueue([result.original])
+  }
+
+  func canDeleteOriginal(_ job: ReductionJob) -> Bool {
+    guard job.state == .completed, let result = job.result, !job.originalDeleted else { return false }
+    return !jobs.contains { $0.state.isActive && $0.input.path == result.original.path }
+  }
+
+  var deletableOriginals: [ReductionJob] {
+    var paths = Set<String>()
+    return jobs.reversed().filter { job in
+      guard canDeleteOriginal(job), let result = job.result else { return false }
+      return paths.insert(result.original.path).inserted
+    }
+  }
+
+  func deleteOriginals(
+    _ ids: Set<UUID>, trash: (URL) throws -> Void = { url in
+      _ = try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+    }
+  ) {
+    var errors: [String] = []
+    var processed = Set<String>()
+    for job in jobs.reversed() where ids.contains(job.id) {
+      guard let result = job.result, processed.insert(result.original.path).inserted else { continue }
+      guard canDeleteOriginal(job) else {
+        errors.append("\(result.original.lastPathComponent)：処理中または削除済みです。")
+        continue
+      }
+      do {
+        guard try FileSnapshot(result.original) == result.originalSnapshot else {
+          throw ReductionError.message("元ファイルが処理後に変更されました。")
+        }
+        guard try FileSnapshot(result.output) == result.outputSnapshot else {
+          throw ReductionError.message("削減済みファイルが処理後に変更されました。")
+        }
+        try trash(result.original)
+        for index in jobs.indices where jobs[index].result?.original.path == result.original.path {
+          jobs[index].originalDeleted = true
+        }
+      } catch {
+        errors.append("\(result.original.lastPathComponent)：\(error.localizedDescription)")
+      }
+    }
+    notice = errors.isEmpty ? nil : "元ファイルをゴミ箱へ移動できませんでした：\n" + errors.joined(separator: "\n")
   }
 
   func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -886,9 +955,16 @@ final class ReducerModel: ObservableObject {
   }
 }
 
+struct OriginalDeletionRequest: Identifiable {
+  let id = UUID()
+  let ids: Set<UUID>
+  let message: String
+}
+
 struct ContentView: View {
   @ObservedObject var model: ReducerModel
   @State private var dropTargeted = false
+  @State private var deletionRequest: OriginalDeletionRequest?
 
   var body: some View {
     VStack(alignment: .leading, spacing: 16) {
@@ -959,6 +1035,14 @@ struct ContentView: View {
         Text("処理一覧（\(model.jobs.count)件）").font(.headline)
         Spacer()
         if model.hasActiveJobs { Button("すべてキャンセル") { model.cancelAll() } }
+        Button("完了分の元ファイルを削除") {
+          let candidates = model.deletableOriginals
+          deletionRequest = OriginalDeletionRequest(
+            ids: Set(candidates.map(\.id)),
+            message: "完了した元ファイル\(candidates.count)件をゴミ箱へ移動します。削減済みファイルは残ります。")
+        }
+        .foregroundColor(.red)
+        .disabled(model.deletableOriginals.isEmpty)
         Button("完了分をクリア") { model.jobs.removeAll { !$0.state.isActive } }
           .disabled(!model.jobs.contains { !$0.state.isActive })
       }
@@ -966,8 +1050,14 @@ struct ContentView: View {
         LazyVStack(spacing: 10) {
           ForEach(model.jobs) { job in
             JobView(
-              job: job, canRetry: model.settings != nil,
-              cancel: { model.cancel(job.id) }, retry: { model.retry(job) })
+              job: job, canRetry: model.settings != nil && !job.originalDeleted,
+              canDeleteOriginal: model.canDeleteOriginal(job),
+              cancel: { model.cancel(job.id) }, retry: { model.retry(job) },
+              deleteOriginal: {
+                deletionRequest = OriginalDeletionRequest(
+                  ids: [job.id],
+                  message: "「\(job.input.lastPathComponent)」をゴミ箱へ移動します。削減済みファイルは残ります。")
+              })
           }
           if model.jobs.isEmpty {
             Text("追加すると自動で開始します。設定は追加した時点の値を使用します。")
@@ -977,6 +1067,12 @@ struct ContentView: View {
       }
     }
     .padding(24).frame(minWidth: 660, minHeight: 650)
+    .alert(item: $deletionRequest) { request in
+      Alert(
+        title: Text("元ファイルを削除しますか？"), message: Text(request.message),
+        primaryButton: .destructive(Text("ゴミ箱へ移動")) { model.deleteOriginals(request.ids) },
+        secondaryButton: .cancel(Text("キャンセル")))
+    }
     .onDrop(of: [UTType.fileURL.identifier], isTargeted: $dropTargeted, perform: model.acceptDrop)
   }
 }
@@ -984,8 +1080,10 @@ struct ContentView: View {
 struct JobView: View {
   let job: ReductionJob
   let canRetry: Bool
+  let canDeleteOriginal: Bool
   let cancel: () -> Void
   let retry: () -> Void
+  let deleteOriginal: () -> Void
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -1008,6 +1106,7 @@ struct JobView: View {
       }
       if let error = job.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
       if let result = job.result {
+        if job.originalDeleted { Text("元ファイルをゴミ箱へ移動済み").font(.caption).foregroundStyle(.secondary) }
         Text(sizeDescription(result)).font(.callout)
         Text(
           "縮小 \(result.resized)枚 ／ JPEG保存 \(result.jpegSaved)枚 ／ 上限以下で維持 \(result.unchanged)枚 ／ 対象外のため維持 \(result.unsupported)枚"
@@ -1017,6 +1116,8 @@ struct JobView: View {
           Text(result.output.lastPathComponent).lineLimit(1).truncationMode(.middle).textSelection(
             .enabled)
           Spacer()
+          Button("元ファイルを削除", action: deleteOriginal)
+            .foregroundColor(.red).disabled(!canDeleteOriginal)
           Button("現在の設定で再削減", action: retry).disabled(!canRetry)
           Button("Finderで表示") { NSWorkspace.shared.activateFileViewerSelecting([result.output]) }
         }
