@@ -1038,6 +1038,7 @@ struct ContentView: View {
   @State private var dropTargeted = false
   @State private var deletionRequest: DeletionRequest?
   @State private var deleteWithoutConfirmation = false
+  @State private var showJPEGHelp = false
 
   var body: some View {
     let minimumReduction = model.minimumReduction
@@ -1070,7 +1071,33 @@ struct ContentView: View {
               .accessibilityLabel("JPEG品質の数値")
             Text("/ 100").foregroundStyle(.secondary)
           }
-          Toggle("画像を強制的にJPEGで保存する", isOn: $model.forceJPEG)
+          HStack(spacing: 6) {
+            Toggle("画像を強制的にJPEGで保存する", isOn: $model.forceJPEG)
+              .fixedSize()
+            Button {
+              showJPEGHelp.toggle()
+            } label: {
+              Image(systemName: "questionmark.circle")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+                .padding(.leading, 14)
+                .onHover { hovering in
+                  NSCursor.pointingHand.set()
+                  if !hovering { NSCursor.arrow.set() }
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("JPEG保存の対象外について")
+            .popover(isPresented: $showJPEGHelp) {
+              VStack(alignment: .leading, spacing: 8) {
+                Text("JPEG保存の対象外").font(.headline)
+                Text("アニメーション画像（GIF・PNG・WebPなど）や複数ページ画像は、JPEGに変換せず、そのまま収録します。長辺の上限を超えていても縮小しません。")
+                Text("macOSの画像処理機能が読み込みに対応していない画像や、指定した形式で書き出せない画像も、そのまま収録します。対応形式はmacOSに依存します。")
+              }
+              .frame(width: 320, alignment: .leading)
+              .padding()
+            }
+          }
           Toggle("ファイル名の文字コードを判別できないアイテムを無視する", isOn: $model.ignoreUndecodableNames)
           Text("無視したアイテムは出力ZIPに含まれません。")
             .font(.caption).foregroundStyle(.secondary)
