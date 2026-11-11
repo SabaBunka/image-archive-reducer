@@ -455,8 +455,19 @@ struct ReducerTests {
     try manager.createDirectory(at: empty, withIntermediateDirectories: false)
     let input = root.appendingPathComponent("empty.zip")
     try archive(empty, at: input, type: "zip", logs: root)
+    let creation = Date(timeIntervalSince1970: 1_600_000_000)
+    let modification = Date(timeIntervalSince1970: 1_500_000_000.123456)
+    try manager.setAttributes([.modificationDate: modification], ofItemAtPath: input.path)
+    try manager.setAttributes([.creationDate: creation], ofItemAtPath: input.path)
+    let inputAttributes = try manager.attributesOfItem(atPath: input.path)
     let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
     try expect(try tool.catalog(result.output, logs: root).entries.isEmpty, "空アーカイブを維持できない")
+    let outputAttributes = try manager.attributesOfItem(atPath: result.output.path)
+    for key in [FileAttributeKey.creationDate, .modificationDate] {
+      try expect(inputAttributes[key] as? Date == outputAttributes[key] as? Date,
+        "元アーカイブの日時を出力ZIPに引き継げない：\(key.rawValue)")
+    }
+    try expect(try FileSnapshot(result.output) == result.outputSnapshot, "出力ZIPの日時設定後の情報を記録できない")
     try manager.removeItem(at: result.output)
     do {
       _ = try ArchiveReducer().reduce(result.original, settings: settings) { progress in
@@ -781,25 +792,46 @@ struct ReducerTests {
       "再削減の保存名が不正")
     try expect(manager.fileExists(atPath: model.jobs[0].result!.output.path), "前回の結果が失われた")
     model.enqueue([input])
-    try expect(!model.canDelete(model.jobs[0]), "処理待ちの元ファイルを削除可能にした")
+    try expect(!model.canDelete(model.jobs[0], target: .original), "処理待ちの元ファイルを削除可能にした")
     model.cancel(model.jobs.last!.id)
     await model.stop()
     let first = model.jobs[0]
     let secondJob = model.jobs[2]
-    func result(_ job: ReductionJob, reduced: Bool) -> ReductionResult {
+    func result(_ job: ReductionJob, before: Int64 = 1000, after: Int64) -> ReductionResult {
       let r = job.result!
       return ReductionResult(original: r.original, output: r.output,
         originalSnapshot: r.originalSnapshot, outputSnapshot: r.outputSnapshot,
-        originalBytes: reduced ? 2 : 1, outputBytes: reduced ? 1 : 2,
+        originalBytes: before, outputBytes: after,
         resized: r.resized, jpegSaved: r.jpegSaved, unchanged: r.unchanged,
         unsupported: r.unsupported, ignoredNames: r.ignoredNames)
     }
-    model.jobs[0].result = result(first, reduced: true)
-    model.jobs[2].result = result(secondJob, reduced: false)
+    try expect(model.minimumReduction == 10, "最低削減率の初期値が不正")
+    for (before, after, target) in [
+      (Int64(1000), Int64(899), DeletionTarget.original), (1000, 900, .original),
+      (1000, 901, .output), (1000, 1000, .output), (1000, 1001, .output),
+      (Int64.max, Int64.max / 10 * 9 + 6, .original),
+      (Int64.max, Int64.max / 10 * 9 + 7, .output), (0, 0, .output),
+    ] {
+      try expect(result(first, before: before, after: after).deletionTarget(minimumReduction: 10) == target,
+        "最低削減率の境界判定が不正：\(before) → \(after)")
+    }
+    model.jobs[0].result = result(first, after: 900)
+    model.jobs[2].result = result(secondJob, after: 901)
+    let completed = [model.jobs[0], model.jobs[2]]
+    model.minimumReductionText = "9"
+    try expect(model.deletionTargets(for: completed)[secondJob.id] == .original,
+      "最低削減率を変更しても処理済みの行に反映されない")
+    model.minimumReductionText = "0"
+    try expect(model.deletionTargets(for: completed).isEmpty && model.settings != nil
+      && ReducerModel(defaults: defaults).minimumReduction == 9,
+      "無効な最低削減率で削除できる、または最後の有効な値を復元できない")
+    model.minimumReductionText = "10"
+    let mixedTargets = model.deletionTargets(for: completed)
+    try expect(mixedTargets == [first.id: .original, secondJob.id: .output], "一括削除の対象が不正")
     let firstOutput = first.result!.output
     let secondOutput = secondJob.result!.output
     try Data("変更済み".utf8).write(to: secondOutput)
-    model.deleteItems([first.id, secondJob.id])
+    model.deleteItems(mixedTargets)
     try expect(!manager.fileExists(atPath: input.path) && manager.fileExists(atPath: firstOutput.path),
       "削減した元ファイルだけを削除できない")
     try expect(!model.jobs.contains { $0.id == first.id }, "削除した行が残った")
@@ -813,12 +845,12 @@ struct ReducerTests {
       try await Task.sleep(for: .milliseconds(10))
     }
     let latest = model.jobs.last!
-    model.jobs[model.jobs.count - 1].result = result(latest, reduced: false)
+    model.jobs[model.jobs.count - 1].result = result(latest, after: 901)
     let latestOutput = latest.result!.output
-    model.deleteItems([latest.id])
+    model.deleteItems(model.deletionTargets(for: [model.jobs.last!]))
     try expect(manager.fileExists(atPath: second.path) && !manager.fileExists(atPath: latestOutput.path),
-      "増加した変換後ファイルだけを削除できない")
-    try expect(!model.jobs.contains { $0.id == latest.id }, "増加した行が残った")
+      "最低削減率未満の変換後ZIPだけを削除できない")
+    try expect(!model.jobs.contains { $0.id == latest.id }, "変換後ZIPを削除した行が残った")
     await model.stop()
     try expect(!model.hasActiveJobs, "終了時にキューが残った")
   }

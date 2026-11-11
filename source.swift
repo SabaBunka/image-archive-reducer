@@ -49,6 +49,20 @@ struct ReductionResult: Sendable {
   let unchanged: Int
   let unsupported: Int
   let ignoredNames: Int
+
+  func deletionTarget(minimumReduction: Int) -> DeletionTarget {
+    guard originalBytes > 0 else { return .output }
+    // 必要な削減量をバイト単位で切り上げ、整数の桁あふれと表示の丸めを避ける。
+    let percent = Int64(minimumReduction)
+    let requiredSavings = originalBytes / 100 * percent + (originalBytes % 100 * percent + 99) / 100
+    return originalBytes - outputBytes >= requiredSavings ? .original : .output
+  }
+}
+
+enum DeletionTarget {
+  case original, output
+
+  var fileLabel: String { self == .original ? "元ファイル" : "変換後ZIP" }
 }
 
 enum ReductionError: LocalizedError {
@@ -692,15 +706,23 @@ struct ArchiveReducer: Sendable {
     else {
       throw ReductionError.message("処理中に元のアーカイブが変更されたため、保存を中止しました。")
     }
-    let outputBytes =
-      (try manager.attributesOfItem(atPath: archive.path)[.size] as? NSNumber)?.int64Value ?? 0
+    try Task.checkCancellation()
+    do {
+      // 古い変更日を設定すると作成日も変わることがあるため、作成日は最後に設定する。
+      try manager.setAttributes([.modificationDate: originalSnapshot.modified], ofItemAtPath: archive.path)
+      if let creationDate = original[.creationDate] as? Date {
+        try manager.setAttributes([.creationDate: creationDate], ofItemAtPath: archive.path)
+      }
+    } catch {
+      throw ReductionError.message("出力ZIPに元ファイルの日時を引き継げませんでした：\(error.localizedDescription)")
+    }
     let outputSnapshot = try FileSnapshot(archive)
     try Task.checkCancellation()
     let output = try Self.publish(archive, source: source, settings: settings)
     return ReductionResult(
       original: source, output: output, originalSnapshot: originalSnapshot,
-      outputSnapshot: outputSnapshot, originalBytes: (original[.size] as? NSNumber)?.int64Value ?? 0,
-      outputBytes: outputBytes, resized: resized, jpegSaved: jpegSaved, unchanged: unchanged,
+      outputSnapshot: outputSnapshot, originalBytes: Int64(originalSnapshot.size),
+      outputBytes: Int64(outputSnapshot.size), resized: resized, jpegSaved: jpegSaved, unchanged: unchanged,
       unsupported: unsupported, ignoredNames: catalog.ignoredNames)
   }
 
@@ -763,6 +785,11 @@ final class ReducerModel: ObservableObject {
       }
     }
   }
+  @Published var minimumReductionText: String {
+    didSet {
+      if let minimumReduction { defaults.set(minimumReduction, forKey: "minimumReduction") }
+    }
+  }
   @Published var forceJPEG: Bool {
     didSet { defaults.set(forceJPEG, forKey: "forceJPEG") }
   }
@@ -779,8 +806,10 @@ final class ReducerModel: ObservableObject {
     self.defaults = defaults
     let edge = defaults.integer(forKey: "longEdge")
     let quality = defaults.integer(forKey: "jpegQuality")
+    let minimumReduction = defaults.integer(forKey: "minimumReduction")
     longEdgeText = String((1...100_000).contains(edge) ? edge : 2000)
     qualityText = String((1...100).contains(quality) ? quality : 85)
+    minimumReductionText = String((1...100).contains(minimumReduction) ? minimumReduction : 10)
     forceJPEG =
       defaults.object(forKey: "forceJPEG") == nil ? true : defaults.bool(forKey: "forceJPEG")
     ignoreUndecodableNames = defaults.object(forKey: "ignoreUndecodableNames") == nil
@@ -795,6 +824,10 @@ final class ReducerModel: ObservableObject {
     return settings.isValid ? settings : nil
   }
   var hasActiveJobs: Bool { jobs.contains { $0.state.isActive } }
+  var minimumReduction: Int? {
+    guard let value = Int(minimumReductionText), (1...100).contains(value) else { return nil }
+    return value
+  }
   var qualitySlider: Double {
     get { Double(min(100, max(1, Int(qualityText) ?? 85))) }
     set { qualityText = String(Int(newValue.rounded())) }
@@ -828,52 +861,58 @@ final class ReducerModel: ObservableObject {
     enqueue([result.original])
   }
 
-  func canDelete(_ job: ReductionJob) -> Bool {
+  func canDelete(_ job: ReductionJob, target: DeletionTarget) -> Bool {
     guard job.state == .completed, let result = job.result else { return false }
-    let reduced = result.outputBytes <= result.originalBytes
-    if reduced && job.originalDeleted { return false }
-    let target = reduced ? result.original : result.output
-    return !jobs.contains { $0.state.isActive && $0.input.path == target.path }
+    if target == .original && job.originalDeleted { return false }
+    let file = target == .original ? result.original : result.output
+    return !jobs.contains { $0.state.isActive && $0.input.path == file.path }
   }
 
-  func deletionCandidates(reduced: Bool) -> [ReductionJob] {
-    jobs.filter { job in
-      guard canDelete(job), let result = job.result else { return false }
-      return (result.outputBytes <= result.originalBytes) == reduced
+  func deletionTargets(for jobs: [ReductionJob]) -> [UUID: DeletionTarget] {
+    guard let minimumReduction else { return [:] }
+    var targets: [UUID: DeletionTarget] = [:]
+    for job in jobs {
+      guard let result = job.result else { continue }
+      let target = result.deletionTarget(minimumReduction: minimumReduction)
+      if canDelete(job, target: target) { targets[job.id] = target }
     }
+    return targets
   }
 
   func deleteItems(
-    _ ids: Set<UUID>, remove: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }
+    _ targets: [UUID: DeletionTarget],
+    remove: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }
   ) {
     var errors: [String] = []
-    var deletedOriginals = Set<String>()
+    var deletedFiles: [String: FileSnapshot] = [:]
     var removedIDs = Set<UUID>()
-    for job in jobs where ids.contains(job.id) {
-      guard let result = job.result else { continue }
-      let reduced = result.outputBytes <= result.originalBytes
-      let target = reduced ? result.original : result.output
-      guard canDelete(job) else {
-        errors.append("\(target.lastPathComponent)：処理中または削除済みです。")
+    for job in jobs {
+      guard let target = targets[job.id], let result = job.result else { continue }
+      let file = target == .original ? result.original : result.output
+      let snapshot = target == .original ? result.originalSnapshot : result.outputSnapshot
+      guard canDelete(job, target: target) else {
+        errors.append("\(file.lastPathComponent)：処理中または削除済みです。")
         continue
       }
       do {
-        if reduced && !deletedOriginals.contains(target.path) {
-          guard try FileSnapshot(result.original) == result.originalSnapshot else {
-            throw ReductionError.message("元ファイルが処理後に変更されました。")
-          }
+        let alreadyDeleted = deletedFiles[file.path]
+        let current = try alreadyDeleted ?? FileSnapshot(file)
+        guard current == snapshot else {
+          throw ReductionError.message("\(target.fileLabel)が処理後に変更されました。")
         }
-        guard try FileSnapshot(result.output) == result.outputSnapshot else {
+        if target == .original, try FileSnapshot(result.output) != result.outputSnapshot {
           throw ReductionError.message("変換後ファイルが処理後に変更されました。")
         }
-        if !reduced || !deletedOriginals.contains(target.path) { try remove(target) }
-        if reduced { deletedOriginals.insert(target.path) }
+        if alreadyDeleted == nil {
+          try remove(file)
+          deletedFiles[file.path] = snapshot
+        }
         removedIDs.insert(job.id)
       } catch {
-        errors.append("\(target.lastPathComponent)：\(error.localizedDescription)")
+        errors.append("\(file.lastPathComponent)：\(error.localizedDescription)")
       }
     }
-    for index in jobs.indices where deletedOriginals.contains(jobs[index].input.path) {
+    for index in jobs.indices where deletedFiles[jobs[index].input.path] != nil {
       jobs[index].originalDeleted = true
     }
     jobs.removeAll { removedIDs.contains($0.id) }
@@ -980,8 +1019,18 @@ final class ReducerModel: ObservableObject {
 
 struct DeletionRequest: Identifiable {
   let id = UUID()
-  let ids: Set<UUID>
-  let message: String
+  let targets: [UUID: DeletionTarget]
+
+  var message: String {
+    let originals = targets.values.filter { $0 == .original }.count
+    let outputs = targets.count - originals
+    return """
+      元ファイルを削除する行：\(originals)件
+      変換後ZIPを削除する行：\(outputs)件
+
+      対象のファイルと一覧の行を削除します。ファイルはゴミ箱に移動せず、元に戻せません。
+      """
+  }
 }
 
 struct ContentView: View {
@@ -991,6 +1040,8 @@ struct ContentView: View {
   @State private var deleteWithoutConfirmation = false
 
   var body: some View {
+    let minimumReduction = model.minimumReduction
+    let deletionTargets = model.deletionTargets(for: model.jobs)
     VStack(alignment: .leading, spacing: 16) {
       HStack {
         Image(systemName: "archivebox").font(.largeTitle).foregroundStyle(.tint)
@@ -1066,26 +1117,37 @@ struct ContentView: View {
           .disabled(!model.jobs.contains { !$0.state.isActive })
       }
       HStack {
-        deletionButton("削減された元ファイルとリストアイテムを削除", disabled: model.deletionCandidates(reduced: true).isEmpty) {
-          requestDeletion(model.deletionCandidates(reduced: true), reduced: true)
+        Button {
+          requestDeletion(deletionTargets)
+        } label: {
+          DeletionLabel(title: "不要なファイルを一括削除", immediate: deleteWithoutConfirmation)
         }
-        deletionButton("増加した変換後ファイルとリストアイテムを削除", disabled: model.deletionCandidates(reduced: false).isEmpty) {
-          requestDeletion(model.deletionCandidates(reduced: false), reduced: false)
-        }
+        .buttonStyle(.plain).disabled(deletionTargets.isEmpty)
+        Spacer()
+        Text("元ファイル削除の最低削減率")
+        TextField("10", text: $model.minimumReductionText)
+          .textFieldStyle(.roundedBorder).frame(width: 42)
+          .accessibilityLabel("元ファイル削除の最低削減率（パーセント）")
+        Text("%").foregroundStyle(.secondary)
         Toggle(isOn: $deleteWithoutConfirmation) {
           Label("確認せずに削除", systemImage: "exclamationmark.triangle.fill")
         }.toggleStyle(.checkbox)
+      }
+      if minimumReduction == nil {
+        Text("最低削減率は1〜100%の整数で指定してください。")
+          .font(.caption).foregroundStyle(.red)
       }
       ScrollView {
         LazyVStack(spacing: 10) {
           ForEach(model.jobs) { job in
             JobView(
               job: job, canRetry: model.settings != nil && !job.originalDeleted,
-              canDelete: model.canDelete(job), deleteWithoutConfirmation: deleteWithoutConfirmation,
+              minimumReduction: minimumReduction, canDelete: deletionTargets[job.id] != nil,
+              deleteWithoutConfirmation: deleteWithoutConfirmation,
               cancel: { model.cancel(job.id) }, retry: { model.retry(job) },
               deleteItem: {
-                if let result = job.result {
-                  requestDeletion([job], reduced: result.outputBytes <= result.originalBytes)
+                if let target = deletionTargets[job.id] {
+                  requestDeletion([job.id: target])
                 }
               })
           }
@@ -1100,48 +1162,51 @@ struct ContentView: View {
     .alert(item: $deletionRequest) { request in
       Alert(
         title: Text("ファイルとリストアイテムを削除しますか？"), message: Text(request.message),
-        primaryButton: .destructive(Text("完全に削除")) { model.deleteItems(request.ids) },
+        primaryButton: .destructive(Text("完全に削除")) { model.deleteItems(request.targets) },
         secondaryButton: .cancel(Text("キャンセル")))
     }
     .onDrop(of: [UTType.fileURL.identifier], isTargeted: $dropTargeted, perform: model.acceptDrop)
   }
 
-  private func requestDeletion(_ jobs: [ReductionJob], reduced: Bool) {
-    let ids = Set(jobs.map(\.id))
+  private func requestDeletion(_ targets: [UUID: DeletionTarget]) {
     if deleteWithoutConfirmation {
-      model.deleteItems(ids)
+      model.deleteItems(targets)
     } else {
-      let target = reduced ? "元ファイル" : "変換後ファイル"
-      deletionRequest = DeletionRequest(ids: ids,
-        message: "対象の\(target)とリストアイテム\(jobs.count)件を削除します。ファイルはゴミ箱に移動せず、元に戻せません。")
+      deletionRequest = DeletionRequest(targets: targets)
     }
-  }
-
-  private func deletionButton(_ title: String, disabled: Bool, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      DeletionLabel(title: title, immediate: deleteWithoutConfirmation)
-    }.buttonStyle(.plain).disabled(disabled)
   }
 }
 
 struct DeletionLabel: View {
   let title: String
   let immediate: Bool
+  var target: DeletionTarget? = nil
+
   var body: some View {
+    let color: Color = immediate ? .red : .orange
+    let shape = RoundedRectangle(cornerRadius: 5)
     HStack(spacing: 4) {
-      if immediate { Image(systemName: "exclamationmark.triangle.fill") }
-      Text(title + (immediate ? "" : "..."))
+      if immediate { Image(systemName: "exclamationmark.triangle.fill").accessibilityHidden(true) }
+      if let target {
+        Image(systemName: target == .original ? "doc.fill" : "doc.zipper")
+          .accessibilityHidden(true)
+      }
+      Text(title + (immediate ? "" : "…"))
     }
     .font(.caption)
     .padding(.horizontal, 7).padding(.vertical, 4)
-    .foregroundColor(immediate ? .red : .orange)
-    .background((immediate ? Color.red : Color.orange).opacity(0.13), in: RoundedRectangle(cornerRadius: 5))
+    .foregroundColor(color)
+    .background(color.opacity(target == .output ? 0.06 : 0.13), in: shape)
+    .overlay {
+      if target == .original { shape.strokeBorder(color.opacity(0.65)) }
+    }
   }
 }
 
 struct JobView: View {
   let job: ReductionJob
   let canRetry: Bool
+  let minimumReduction: Int?
   let canDelete: Bool
   let deleteWithoutConfirmation: Bool
   let cancel: () -> Void
@@ -1169,8 +1234,9 @@ struct JobView: View {
       }
       if let error = job.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
       if let result = job.result {
+        let target = minimumReduction.map { result.deletionTarget(minimumReduction: $0) }
         if job.originalDeleted { Text("元ファイルを削除済み").font(.caption).foregroundStyle(.secondary) }
-        Text(sizeDescription(result)).font(.callout)
+        Text(sizeDescription(result, target: target)).font(.callout)
         Text(
           "縮小 \(result.resized)枚 ／ JPEG保存 \(result.jpegSaved)枚 ／ 上限以下で維持 \(result.unchanged)枚 ／ 対象外のため維持 \(result.unsupported)枚"
         )
@@ -1183,11 +1249,12 @@ struct JobView: View {
           Text(result.output.lastPathComponent).lineLimit(1).truncationMode(.middle).textSelection(
             .enabled)
           Spacer()
-          Button(action: deleteItem) {
-            DeletionLabel(title: result.outputBytes <= result.originalBytes
-              ? "元ファイルとリストアイテムを削除" : "変換後ファイルとリストアイテムを削除",
-              immediate: deleteWithoutConfirmation)
-          }.buttonStyle(.plain).disabled(!canDelete)
+          if let target {
+            Button(action: deleteItem) {
+              DeletionLabel(title: "\(target.fileLabel)を削除",
+                immediate: deleteWithoutConfirmation, target: target)
+            }.buttonStyle(.plain).disabled(!canDelete)
+          }
           Button("現在の設定で再削減", action: retry).disabled(!canRetry)
           Button("Finderで表示") { NSWorkspace.shared.activateFileViewerSelecting([result.output]) }
         }
@@ -1197,13 +1264,17 @@ struct JobView: View {
     .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
   }
 
-  private func sizeDescription(_ result: ReductionResult) -> String {
+  private func sizeDescription(_ result: ReductionResult, target: DeletionTarget?) -> String {
     let before = ByteCountFormatter.string(fromByteCount: result.originalBytes, countStyle: .file)
     let after = ByteCountFormatter.string(fromByteCount: result.outputBytes, countStyle: .file)
     guard result.originalBytes > 0 else { return "\(before) → \(after)" }
-    let change = (1 - Double(result.outputBytes) / Double(result.originalBytes)) * 100
+    let change = Double(result.originalBytes - result.outputBytes) / Double(result.originalBytes) * 100
     let label = change >= 0 ? "削減" : "増加"
-    return "\(before) → \(after)（\(String(format: "%.1f", abs(change)))%\(label)）"
+    let percent = String(format: "%.1f", abs(change))
+    if let minimumReduction, target == .output, change > 0, Double(percent) == Double(minimumReduction) {
+      return "\(before) → \(after)（削減率 \(minimumReduction)%未満）"
+    }
+    return "\(before) → \(after)（\(percent)%\(label)）"
   }
 }
 
