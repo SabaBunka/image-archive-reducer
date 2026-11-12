@@ -236,7 +236,7 @@ struct ReducerTests {
       let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
       try expect(
         result.resized == 3 && result.unchanged == 1 && result.unsupported == 2, "処理件数が不正：\(type)")
-      try expect(result.output.lastPathComponent == "元のアーカイブ-\(type)_200px_q85_元形式.zip", "保存名が不正")
+      try expect(result.output.lastPathComponent == "元のアーカイブ-\(type) (200px_q85_元形式).zip", "保存名が不正")
       try expect(try Data(contentsOf: result.original) == original, "原本の内容が変化した")
       let output = root.appendingPathComponent("output-" + type)
       try manager.createDirectory(at: output, withIntermediateDirectories: false)
@@ -488,7 +488,7 @@ struct ReducerTests {
     let root = try root()
     defer { try? manager.removeItem(at: root) }
     let input = root.appendingPathComponent("入力.zip")
-    let base = "入力_200px_q85_元形式"
+    let base = "入力 (200px_q85_元形式)"
     let occupied = root.appendingPathComponent(base + ".zip")
     let occupiedDirectory = root.appendingPathComponent(base + "_2.zip")
     let occupiedLink = root.appendingPathComponent(base + "_3.zip")
@@ -521,16 +521,16 @@ struct ReducerTests {
     try archive(folder, at: input, type: "zip", logs: root)
     let originalData = try Data(contentsOf: input)
     let first = try ArchiveReducer().reduce(input, settings: settings) { _ in }
-    try expect(first.output.lastPathComponent == "作品_原本_200px_q85_元形式.zip", "原本の名前を維持できない")
+    try expect(first.output.lastPathComponent == "作品_原本 (200px_q85_元形式).zip", "原本の名前を維持できない")
     let firstData = try Data(contentsOf: first.output)
     let next = try ArchiveReducer().reduce(
       first.original, settings: ReductionSettings(longEdge: 400, jpegQuality: 70, forceJPEG: true)
     ) { _ in }
-    try expect(next.output.lastPathComponent == "作品_原本_400px_q70_jpeg.zip", "設定を反映した保存名が不正")
+    try expect(next.output.lastPathComponent == "作品_原本 (400px_q70_jpeg).zip", "設定を反映した保存名が不正")
     try expect(try Data(contentsOf: next.original) == originalData, "再削減で原本が変化した")
     try expect(try Data(contentsOf: first.output) == firstData, "再削減で前回の結果が変化した")
     let repeated = try ArchiveReducer().reduce(first.original, settings: settings) { _ in }
-    try expect(repeated.output.lastPathComponent == "作品_原本_200px_q85_元形式_2.zip", "同設定の再削減に連番が付かない")
+    try expect(repeated.output.lastPathComponent == "作品_原本 (200px_q85_元形式)_2.zip", "同設定の再削減に連番が付かない")
     let extracted = root.appendingPathComponent("extracted")
     _ = try tool.run(["x", "-o" + extracted.path, "--", next.output.path], logDirectory: root)
     let image = try properties(extracted.appendingPathComponent("photo.jpg"))
@@ -559,7 +559,7 @@ struct ReducerTests {
       try archive(files, at: input, type: type, logs: workspace)
       let originalData = try Data(contentsOf: input)
       let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
-      try expect(result.output.lastPathComponent == "NAS検証-" + type + "_200px_q85_元形式.zip", "NAS上の保存名が不正")
+      try expect(result.output.lastPathComponent == "NAS検証-" + type + " (200px_q85_元形式).zip", "NAS上の保存名が不正")
       try expect(try Data(contentsOf: result.original) == originalData, "NAS上の原本が変化した")
       let next = try ArchiveReducer().reduce(result.original, settings: settings) { _ in }
       try expect(next.original == result.original && next.output != result.output, "NAS上で再削減できない")
@@ -681,7 +681,7 @@ struct ReducerTests {
       throw TestFailure(description: "キャンセルが反映されない")
     } catch is CancellationError {}
     try expect(
-      !manager.fileExists(atPath: root.appendingPathComponent("cancel_200px_q85_元形式.zip").path),
+      !manager.fileExists(atPath: root.appendingPathComponent("cancel (200px_q85_元形式).zip").path),
       "キャンセルしたZIPが残った")
     try expect(
       try manager.contentsOfDirectory(atPath: root.path).allSatisfy {
@@ -760,7 +760,7 @@ struct ReducerTests {
     try expect(
       model.jobs[0].state == .completed && model.jobs[1].state == .cancelled, "キューの完了・キャンセルが不正")
     try expect(
-      !manager.fileExists(atPath: root.appendingPathComponent("second_200px_q85_jpeg.zip").path),
+      !manager.fileExists(atPath: root.appendingPathComponent("second (200px_q85_jpeg).zip").path),
       "待機中キャンセルが反映されない")
     model.qualityText = "85"
     let provider = NSItemProvider(item: second as NSURL, typeIdentifier: UTType.fileURL.identifier)
@@ -788,7 +788,7 @@ struct ReducerTests {
     }
     try expect(model.jobs[3].state == .completed && model.jobs[3].settings.longEdge == 250,
       "再削減の完了または設定の固定が不正")
-    try expect(model.jobs[3].result?.output.lastPathComponent == "queue_250px_q75_元形式.zip",
+    try expect(model.jobs[3].result?.output.lastPathComponent == "queue (250px_q75_元形式).zip",
       "再削減の保存名が不正")
     try expect(manager.fileExists(atPath: model.jobs[0].result!.output.path), "前回の結果が失われた")
     model.enqueue([input])

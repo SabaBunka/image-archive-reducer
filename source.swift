@@ -731,7 +731,7 @@ struct ArchiveReducer: Sendable {
     let directory = source.deletingLastPathComponent()
     let mode = settings.forceJPEG ? "jpeg" : "元形式"
     let base = source.deletingPathExtension().lastPathComponent
-      + "_\(settings.longEdge)px_q\(settings.jpegQuality)_\(mode)"
+      + " (\(settings.longEdge)px_q\(settings.jpegQuality)_\(mode))"
     for index in 1...100_000 {
       try Task.checkCancellation()
       let suffix = index == 1 ? "" : "_\(index)"
