@@ -49,6 +49,7 @@ struct ReductionResult: Sendable {
   let unchanged: Int
   let unsupported: Int
   let ignoredNames: Int
+  var skippedPaths: [String] = []
 
   func deletionTarget(minimumReduction: Int) -> DeletionTarget {
     guard originalBytes > 0 else { return .output }
@@ -72,6 +73,21 @@ enum ReductionError: LocalizedError {
     case .message(let message): return message
     }
   }
+}
+
+func withArchivePath<T>(_ path: String, _ body: () throws -> T) throws -> T {
+  do { return try body() }
+  catch is CancellationError { throw CancellationError() }
+  catch {
+    throw ReductionError.message("\(error.localizedDescription)\nアーカイブ内のパス：\(path)")
+  }
+}
+
+struct ImageProcessingError: LocalizedError {
+  let path: String
+  let reason: String
+  let originalSnapshot: FileSnapshot
+  var errorDescription: String? { "\(reason)\nアーカイブ内のパス：\(path)" }
 }
 
 // アーカイブ処理は画面から独立させ、子プロセスと一時領域を処理単位で所有する。
@@ -264,12 +280,14 @@ struct ArchiveCatalog {
         guard fields[key] == nil else { throw ReductionError.message("一覧の項目が重複しています。") }
         fields[key] = String(line[split.upperBound...])
       }
-      if fields["Encrypted"] == "+" { throw ReductionError.message("暗号化アーカイブには対応していません。") }
-      if fields["Split Before"] == "+" || fields["Split After"] == "+" {
-        throw ReductionError.message("分割アーカイブには対応していません。")
-      }
       guard let archivePath = fields["Path"] else {
         throw ReductionError.message("一覧のファイル名が見つかりません。")
+      }
+      if fields["Encrypted"] == "+" {
+        throw ReductionError.message("暗号化アーカイブには対応していません。\nアーカイブ内のパス：\(archivePath)")
+      }
+      if fields["Split Before"] == "+" || fields["Split After"] == "+" {
+        throw ReductionError.message("分割アーカイブには対応していません。\nアーカイブ内のパス：\(archivePath)")
       }
       var path = archivePath
       let attributes = fields["Attributes"] ?? ""
@@ -277,12 +295,12 @@ struct ArchiveCatalog {
       if !(fields["Symbolic Link"] ?? "").isEmpty || !(fields["Hard Link"] ?? "").isEmpty
         || attributes.split(separator: " ").last?.hasPrefix("l") == true
       {
-        throw ReductionError.message("リンクを含むアーカイブは、構造を維持できないため処理しません。")
+        throw ReductionError.message("リンクを含むアーカイブは、構造を維持できないため処理しません。\nアーカイブ内のパス：\(path)")
       }
       if let mode = attributes.split(separator: " ").last, mode.count >= 10,
         let kind = mode.first, "bcps".contains(kind)
       {
-        throw ReductionError.message("特殊なファイルを含むアーカイブには対応していません。")
+        throw ReductionError.message("特殊なファイルを含むアーカイブには対応していません。\nアーカイブ内のパス：\(path)")
       }
       if isZIP {
         let flags = (fields["Characteristics"] ?? "").split(separator: " ")
@@ -360,16 +378,16 @@ struct ArchiveCatalog {
       for name in try Self.childNames(directory) {
         try Task.checkCancellation()
         let url = directory.appendingPathComponent(name)
-        let values = try url.resourceValues(forKeys: [
+        let relative = prefix + name
+        let values = try withArchivePath(relative) { try url.resourceValues(forKeys: [
           .isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
-        ])
+        ]) }
         guard values.isSymbolicLink != true,
           values.isDirectory == true || values.isRegularFile == true
         else {
-          throw ReductionError.message("展開結果にリンクまたは特殊なファイルが含まれています。")
+          throw ReductionError.message("展開結果にリンクまたは特殊なファイルが含まれています：\(relative)")
         }
-        let relative = prefix + name
-        guard actual[relative] == nil else { throw ReductionError.message("展開後に名前が衝突しました。") }
+        guard actual[relative] == nil else { throw ReductionError.message("展開後に名前が衝突しました：\(relative)") }
         actual[relative] = values.isDirectory == true
         if values.isRegularFile == true, expectedFiles[relative] != values.fileSize.map(Int64.init)
         {
@@ -442,18 +460,18 @@ enum ImageReducer {
       {
         return .unsupported
       }
-      throw ReductionError.message("画像を読み取れません：\(url.lastPathComponent)")
+      throw ReductionError.message("画像を読み取れません。")
     }
     let imageCount = CGImageSourceGetCount(source)
     guard imageCount > 0 else {
-      throw ReductionError.message("画像を読み取れません：\(url.lastPathComponent)")
+      throw ReductionError.message("画像を読み取れません。")
     }
     guard imageCount == 1 else { return .unsupported }
     guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
       let width = properties[kCGImagePropertyPixelWidth] as? Int,
       let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0
     else {
-      throw ReductionError.message("画像の寸法を読み取れません：\(url.lastPathComponent)")
+      throw ReductionError.message("画像の寸法を読み取れません。")
     }
     let needsResize = max(width, height) > settings.longEdge
     guard needsResize || settings.forceJPEG else { return .unchanged }
@@ -472,7 +490,7 @@ enum ImageReducer {
           kCGImageSourceShouldCacheImmediately: true,
         ] as CFDictionary), max(image.width, image.height) <= settings.longEdge
     else {
-      throw ReductionError.message("画像を縮小できません：\(url.lastPathComponent)")
+      throw ReductionError.message("画像を縮小できません。")
     }
     let outputImage = settings.forceJPEG ? try jpegPixels(image) : image
     try Task.checkCancellation()
@@ -480,7 +498,7 @@ enum ImageReducer {
     defer { try? FileManager.default.removeItem(at: temporary) }
     guard let destination = CGImageDestinationCreateWithURL(temporary as CFURL, outputType, 1, nil)
     else {
-      throw ReductionError.message("指定した画像形式で保存できません：\(url.lastPathComponent)")
+      throw ReductionError.message("指定した画像形式で保存できません。")
     }
     // 色情報などを引き継ぎ、向きと寸法は実際に保存する画素に合わせる。
     var outputProperties = properties
@@ -513,7 +531,7 @@ enum ImageReducer {
       savedProperties[kCGImagePropertyPixelWidth] as? Int == image.width,
       savedProperties[kCGImagePropertyPixelHeight] as? Int == image.height
     else {
-      throw ReductionError.message("縮小画像の保存に失敗しました：\(url.lastPathComponent)")
+      throw ReductionError.message("縮小画像の保存に失敗しました。")
     }
     try Task.checkCancellation()
     let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
@@ -552,7 +570,7 @@ enum ImageReducer {
         return candidate
       }
     }
-    throw ReductionError.message("JPEG保存名の連番が上限に達しました：\(source.lastPathComponent)")
+    throw ReductionError.message("JPEG保存名の連番が上限に達しました。")
   }
 
   private static func jpegPixels(_ image: CGImage) throws -> CGImage {
@@ -580,7 +598,8 @@ struct ArchiveReducer: Sendable {
   var tool = ArchiveTool.bundled
 
   func reduce(
-    _ input: URL, settings: ReductionSettings, progress: @Sendable (ReductionProgress) -> Void
+    _ input: URL, settings: ReductionSettings, skippedPaths: Set<String> = [],
+    expectedSnapshot: FileSnapshot? = nil, progress: @Sendable (ReductionProgress) -> Void
   ) throws -> ReductionResult {
     guard settings.isValid else {
       throw ReductionError.message("長辺は1〜100000px、JPEG品質は1〜100で指定してください。")
@@ -596,6 +615,9 @@ struct ArchiveReducer: Sendable {
     }
     let original = try manager.attributesOfItem(atPath: source.path)
     let originalSnapshot = try FileSnapshot(source, attributes: original)
+    if let expectedSnapshot, originalSnapshot != expectedSnapshot {
+      throw ReductionError.message("元のアーカイブが変更されたため、スキップして再処理できません。")
+    }
     let comparesFileNumbers =
       (try? source.resourceValues(forKeys: [.volumeSupportsPersistentIDsKey])
         .volumeSupportsPersistentIDs) == true
@@ -621,12 +643,16 @@ struct ArchiveReducer: Sendable {
     if catalog.usesJapaneseEncoding || catalog.ignoredNames > 0 {
       // 文字コードが混在するZIPは、個別に展開して名前を保持する。
       for (path, directory) in catalog.paths where directory {
-        try manager.createDirectory(
-          at: staging.appendingPathComponent(path), withIntermediateDirectories: true)
+        try withArchivePath(path) {
+          try manager.createDirectory(
+            at: staging.appendingPathComponent(path), withIntermediateDirectories: true)
+        }
       }
       for entry in catalog.files {
-        try tool.extract(
-          entry, from: source, to: staging.appendingPathComponent(entry.path), logs: workspace)
+        try withArchivePath(entry.path) {
+          try tool.extract(
+            entry, from: source, to: staging.appendingPathComponent(entry.path), logs: workspace)
+        }
       }
     } else {
       _ = try tool.run(
@@ -635,9 +661,11 @@ struct ArchiveReducer: Sendable {
       for entry in catalog.files
       where !manager.fileExists(atPath: staging.appendingPathComponent(entry.path).path) {
         let output = staging.appendingPathComponent(entry.path)
-        try manager.createDirectory(
-          at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try tool.extract(entry, from: source, to: output, logs: workspace)
+        try withArchivePath(entry.path) {
+          try manager.createDirectory(
+            at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+          try tool.extract(entry, from: source, to: output, logs: workspace)
+        }
       }
     }
     try catalog.verifyExtraction(at: staging)
@@ -655,10 +683,19 @@ struct ArchiveReducer: Sendable {
         ReductionProgress(
           message: "画像を確認・縮小中 \(index + 1)/\(files.count)：\(entry.path)",
           fraction: Double(index) / Double(max(files.count, 1))))
-      let outcome = try autoreleasepool {
-        try ImageReducer.reduce(
-          staging.appendingPathComponent(entry.path), settings: settings,
-          temporaryDirectory: workspace, occupiedPaths: occupiedPaths)
+      if skippedPaths.contains(entry.path) { continue }
+      let outcome: ImageReducer.Outcome
+      do {
+        outcome = try autoreleasepool {
+          try ImageReducer.reduce(
+            staging.appendingPathComponent(entry.path), settings: settings,
+            temporaryDirectory: workspace, occupiedPaths: occupiedPaths)
+        }
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch {
+        throw ImageProcessingError(
+          path: entry.path, reason: error.localizedDescription, originalSnapshot: originalSnapshot)
       }
       switch outcome {
       case .processed(let didResize, let didSaveJPEG, let output):
@@ -690,11 +727,13 @@ struct ArchiveReducer: Sendable {
       throw ReductionError.message("ZIP作成後のファイル名・フォルダ構造が一致しません。保存を中止しました。")
     }
     for entry in outputCatalog.files {
-      let bytes =
-        try manager.attributesOfItem(atPath: staging.appendingPathComponent(entry.path).path)[.size]
-        as? NSNumber
-      guard bytes?.int64Value == entry.size else {
-        throw ReductionError.message("ZIP内のファイルサイズが一致しません。")
+      try withArchivePath(entry.path) {
+        let bytes =
+          try manager.attributesOfItem(atPath: staging.appendingPathComponent(entry.path).path)[.size]
+          as? NSNumber
+        guard bytes?.int64Value == entry.size else {
+          throw ReductionError.message("ZIP内のファイルサイズが一致しません。")
+        }
       }
     }
     _ = try tool.run(["t", "-bso0", "-bse2", "--", archive.path], logDirectory: workspace)
@@ -723,7 +762,8 @@ struct ArchiveReducer: Sendable {
       original: source, output: output, originalSnapshot: originalSnapshot,
       outputSnapshot: outputSnapshot, originalBytes: Int64(originalSnapshot.size),
       outputBytes: Int64(outputSnapshot.size), resized: resized, jpegSaved: jpegSaved, unchanged: unchanged,
-      unsupported: unsupported, ignoredNames: catalog.ignoredNames)
+      unsupported: unsupported, ignoredNames: catalog.ignoredNames,
+      skippedPaths: skippedPaths.sorted())
   }
 
   static func publish(_ archive: URL, source: URL, settings: ReductionSettings) throws -> URL {
@@ -762,11 +802,14 @@ struct ReductionJob: Identifiable {
   let id = UUID()
   let input: URL
   let settings: ReductionSettings
+  var skippedPaths: Set<String> = []
+  var expectedSnapshot: FileSnapshot?
   var state = JobState.queued
   var progress = ReductionProgress(message: "待機中")
   var result: ReductionResult?
   var originalDeleted = false
   var error: String?
+  var imageError: ImageProcessingError?
 }
 
 @MainActor
@@ -859,6 +902,17 @@ final class ReducerModel: ObservableObject {
   func retry(_ job: ReductionJob) {
     guard let result = job.result, !job.originalDeleted else { return }
     enqueue([result.original])
+  }
+
+  func retrySkippingImage(_ job: ReductionJob) {
+    guard job.state == .failed, let failure = job.imageError, !job.originalDeleted,
+      !jobs.contains(where: { $0.input == job.input && $0.state.isActive })
+    else { return }
+    var paths = job.skippedPaths
+    paths.insert(failure.path)
+    jobs.append(ReductionJob(input: job.input, settings: job.settings,
+      skippedPaths: paths, expectedSnapshot: failure.originalSnapshot))
+    if runner == nil { runner = Task { await runQueue() } }
   }
 
   func canDelete(_ job: ReductionJob, target: DeletionTarget) -> Bool {
@@ -986,7 +1040,8 @@ final class ReducerModel: ObservableObject {
       let job = jobs[index]
       jobs[index].state = .running
       let task = Task.detached(priority: .userInitiated) {
-        try ArchiveReducer().reduce(job.input, settings: job.settings) { progress in
+        try ArchiveReducer().reduce(job.input, settings: job.settings,
+          skippedPaths: job.skippedPaths, expectedSnapshot: job.expectedSnapshot) { progress in
           Task { @MainActor in
             guard let index = self.jobs.firstIndex(where: { $0.id == job.id }),
               self.jobs[index].state == .running
@@ -1008,6 +1063,7 @@ final class ReducerModel: ObservableObject {
           let cancelled = error is CancellationError
           jobs[index].state = cancelled ? .cancelled : .failed
           jobs[index].error = cancelled ? nil : error.localizedDescription
+          jobs[index].imageError = error as? ImageProcessingError
           jobs[index].progress = ReductionProgress(message: cancelled ? "キャンセル済み" : "失敗")
         }
       }
@@ -1172,6 +1228,8 @@ struct ContentView: View {
               minimumReduction: minimumReduction, canDelete: deletionTargets[job.id] != nil,
               deleteWithoutConfirmation: deleteWithoutConfirmation,
               cancel: { model.cancel(job.id) }, retry: { model.retry(job) },
+              canRetrySkippingImage: !model.jobs.contains { $0.input == job.input && $0.state.isActive },
+              retrySkippingImage: { model.retrySkippingImage(job) },
               deleteItem: {
                 if let target = deletionTargets[job.id] {
                   requestDeletion([job.id: target])
@@ -1238,6 +1296,8 @@ struct JobView: View {
   let deleteWithoutConfirmation: Bool
   let cancel: () -> Void
   let retry: () -> Void
+  let canRetrySkippingImage: Bool
+  let retrySkippingImage: () -> Void
   let deleteItem: () -> Void
 
   var body: some View {
@@ -1260,6 +1320,12 @@ struct JobView: View {
         }
       }
       if let error = job.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+      if job.imageError != nil && !job.originalDeleted {
+        Button("この画像を変換せず再処理", action: retrySkippingImage)
+          .disabled(!canRetrySkippingImage)
+        Text("失敗した画像を元のまま収録し、同じ設定で再処理します。")
+          .font(.caption).foregroundStyle(.secondary)
+      }
       if let result = job.result {
         let target = minimumReduction.map { result.deletionTarget(minimumReduction: $0) }
         if job.originalDeleted { Text("元ファイルを削除済み").font(.caption).foregroundStyle(.secondary) }
@@ -1271,6 +1337,10 @@ struct JobView: View {
         if result.ignoredNames > 0 {
           Text("文字コードを判別できず除外したアイテム：\(result.ignoredNames)件")
             .font(.caption).foregroundStyle(.orange)
+        }
+        if !result.skippedPaths.isEmpty {
+          Text("変換せず収録した画像：\(result.skippedPaths.count)件\n" + result.skippedPaths.joined(separator: "\n"))
+            .font(.caption).foregroundStyle(.orange).textSelection(.enabled)
         }
         HStack {
           Text(result.output.lastPathComponent).lineLimit(1).truncationMode(.middle).textSelection(

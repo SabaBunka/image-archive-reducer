@@ -613,15 +613,80 @@ struct ReducerTests {
     }
   }
 
+  @MainActor
+  static func testSkipRetry() async throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let folder = root.appendingPathComponent("input/階層")
+    try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+    let bad = Data("壊れた画像".utf8)
+    for name in ["a.jpg", "b.png"] { try bad.write(to: folder.appendingPathComponent(name)) }
+    try image(folder.appendingPathComponent("正常.png"), width: 400, height: 200, type: .png)
+    let input = root.appendingPathComponent("input.zip")
+    try archive(folder.deletingLastPathComponent(), at: input, type: "zip", logs: root)
+    let model = ReducerModel(defaults: MemoryDefaults())
+    model.longEdgeText = "200"
+    model.enqueue([input])
+    func waitForQueue() async throws {
+      for _ in 0..<1000 {
+        if !model.hasActiveJobs { return }
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      throw TestFailure(description: "再処理が終了しない")
+    }
+    try await waitForQueue()
+    try expect(model.jobs[0].state == .failed && model.jobs[0].imageError != nil, "初回に停止しない")
+    model.longEdgeText = "300"
+    model.retrySkippingImage(model.jobs[0])
+    try await waitForQueue()
+    try expect(model.jobs[1].state == .failed && model.jobs[1].imageError != nil, "別の破損画像で停止しない")
+    model.retrySkippingImage(model.jobs[1])
+    try await waitForQueue()
+    guard let result = model.jobs[2].result else { throw TestFailure(description: "再処理が完了しない") }
+    try expect(model.jobs[2].settings.longEdge == 200, "再処理に元の設定が使われない")
+    try expect(Set(result.skippedPaths) == ["階層/a.jpg", "階層/b.png"], "スキップしたパスが不正")
+    let output = root.appendingPathComponent("output")
+    _ = try tool.run(["x", "-o" + output.path, "--", result.output.path], logDirectory: root)
+    for name in ["a.jpg", "b.png"] {
+      try expect(try Data(contentsOf: output.appendingPathComponent("階層/" + name)) == bad, "元画像が保持されない")
+    }
+    let converted = try properties(output.appendingPathComponent("階層/正常.jpg"))
+    try expect(max(converted.1, converted.2) == 200, "正常な画像が変換されない")
+    let handle = try FileHandle(forWritingTo: input)
+    try handle.seekToEnd()
+    try handle.write(contentsOf: Data([0]))
+    try handle.close()
+    model.retrySkippingImage(model.jobs[0])
+    try await waitForQueue()
+    try expect(model.jobs[3].state == .failed && model.jobs[3].error?.contains("変更された") == true,
+      "変更された元アーカイブで再処理した")
+  }
+
   static func testFailures() throws {
     let root = try root()
     defer { try? manager.removeItem(at: root) }
     let folder = root.appendingPathComponent("input")
     try manager.createDirectory(at: folder, withIntermediateDirectories: false)
-    try Data("破損した画像".utf8).write(to: folder.appendingPathComponent("broken.jpg"))
+    let nested = folder.appendingPathComponent("日本語/内側", isDirectory: true)
+    try manager.createDirectory(at: nested, withIntermediateDirectories: true)
+    try Data("破損した画像".utf8).write(to: nested.appendingPathComponent("broken.jpg"))
     let broken = root.appendingPathComponent("broken.zip")
     try archive(folder, at: broken, type: "zip", logs: root)
     try mustFail(broken, containing: "画像を読み取れません")
+    try mustFail(broken, containing: "アーカイブ内のパス：日本語/内側/broken.jpg")
+    do {
+      try withArchivePath("階層/画像.png") {
+        throw ReductionError.message("JPEG用の画像を準備できません。")
+      }
+      throw TestFailure(description: "エラーが伝播しない")
+    } catch let error as ReductionError {
+      try expect(error.localizedDescription.contains("JPEG用の画像を準備できません。"), "原因が失われた")
+      try expect(error.localizedDescription.contains("階層/画像.png"), "画像のパスが失われた")
+    }
+    do {
+      try withArchivePath("画像.png") { throw CancellationError() }
+      throw TestFailure(description: "キャンセルが伝播しない")
+    } catch is CancellationError {}
     let encrypted = root.appendingPathComponent("encrypted.zip")
     try archive(folder, at: encrypted, type: "zip", logs: root, extra: ["-psecret"])
     try mustFail(encrypted, containing: "暗号化")
@@ -877,6 +942,7 @@ struct ReducerTests {
       try testRAR()
       print("成功：RAR4・RAR5のZIP変換")
       try testFailures()
+      try await testSkipRetry()
       print("成功：破損画像・暗号化・破損アーカイブの失敗と後始末")
       try testUnsafeCatalogs()
       print("成功：パス逸脱・リンク・衝突・分割の拒否")
