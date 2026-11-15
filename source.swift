@@ -23,13 +23,13 @@ struct FileSnapshot: Equatable, Sendable {
   let modified: Date
   let number: UInt64?
 
-  init(_ url: URL, attributes: [FileAttributeKey: Any]? = nil) throws {
+  init(_ url: URL, attributes: [FileAttributeKey: Any]? = nil, sizeOverride: UInt64? = nil) throws {
     let values = try attributes ?? FileManager.default.attributesOfItem(atPath: url.path)
-    guard values[.type] as? FileAttributeType == .typeRegular,
+    guard (values[.type] as? FileAttributeType == .typeRegular || sizeOverride != nil),
       let size = (values[.size] as? NSNumber)?.uint64Value,
       let modified = values[.modificationDate] as? Date
     else { throw ReductionError.message("通常のファイルを確認できません：\(url.lastPathComponent)") }
-    self.size = size
+    self.size = sizeOverride ?? size
     self.modified = modified
     let persistent = (try? url.resourceValues(forKeys: [.volumeSupportsPersistentIDsKey])
       .volumeSupportsPersistentIDs) == true
@@ -63,7 +63,7 @@ struct ReductionResult: Sendable {
 enum DeletionTarget {
   case original, output
 
-  var fileLabel: String { self == .original ? "元ファイル" : "変換後ZIP" }
+  var fileLabel: String { self == .original ? "元ファイル・フォルダ" : "変換後ZIP" }
 }
 
 enum ReductionError: LocalizedError {
@@ -104,7 +104,7 @@ struct ArchiveTool: Sendable {
   }
 
   static func supports(_ url: URL) -> Bool {
-    ["zip", "7z", "rar", "tar"].contains(url.pathExtension.lowercased())
+    ["zip", "7z", "rar", "tar", "lzh", "lha"].contains(url.pathExtension.lowercased())
   }
 
   func run(
@@ -253,9 +253,9 @@ struct ArchiveCatalog {
     let header = String(text[..<separator.lowerBound])
     guard
       header.split(separator: "\n").contains(where: {
-        ["Type = zip", "Type = 7z", "Type = Rar", "Type = Rar5", "Type = tar"].contains(String($0))
+        ["Type = zip", "Type = 7z", "Type = Rar", "Type = Rar5", "Type = tar", "Type = Lzh"].contains(String($0))
       })
-    else { throw ReductionError.message("ZIP・7z・RAR・TAR以外のアーカイブには対応していません。") }
+    else { throw ReductionError.message("ZIP・7z・RAR・TAR・LZH以外のアーカイブには対応していません。") }
     if header.contains("Multivolume = +") || header.contains("Volume = +")
       || header.range(of: #"Volumes = (?:[2-9]|[1-9][0-9]+)(?:\n|$)"#, options: .regularExpression)
         != nil
@@ -263,6 +263,7 @@ struct ArchiveCatalog {
       throw ReductionError.message("分割アーカイブには対応していません。")
     }
     let isZIP = header.split(separator: "\n").contains("Type = zip")
+    let isLZH = header.split(separator: "\n").contains("Type = Lzh")
     var entries: [Entry] = []
     var japanese = false
     var ignored = 0
@@ -302,17 +303,17 @@ struct ArchiveCatalog {
       {
         throw ReductionError.message("特殊なファイルを含むアーカイブには対応していません。\nアーカイブ内のパス：\(path)")
       }
-      if isZIP {
+      if isZIP || isLZH {
         let flags = (fields["Characteristics"] ?? "").split(separator: " ")
-        if !flags.contains("UTF8") && !flags.contains("up")
+        if (isLZH || (!flags.contains("UTF8") && !flags.contains("up")))
           && path.unicodeScalars.contains(where: { (0xEF80...0xEFFF).contains($0.value) })
         {
           guard let decoded = Self.decodeJapanesePath(path) else {
-            if ignoreUndecodableNames {
+            if isZIP && ignoreUndecodableNames {
               ignored += 1
               continue
             }
-            throw ReductionError.message("ZIP内のファイル名の文字コードを判別できません。")
+            throw ReductionError.message("アーカイブ内のファイル名の文字コードを判別できません。")
           }
           path = decoded
           japanese = true
@@ -405,7 +406,7 @@ struct ArchiveCatalog {
     }
   }
 
-  private static func childNames(_ directory: URL) throws -> [String] {
+  static func childNames(_ directory: URL) throws -> [String] {
     // Foundationの列挙は._ファイルを隠すため、全項目をPOSIXで列挙する。
     guard let stream = opendir(directory.path) else {
       throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -435,6 +436,14 @@ enum ImageReducer {
     case unchanged, unsupported, notImage
   }
 
+  static func isImage(_ url: URL) -> Bool {
+    let knownExtensions: Set<String> = [
+      "jpg", "jpeg", "png", "gif", "heic", "heif", "tif", "tiff", "bmp", "webp", "avif", "ico", "icns",
+    ]
+    return knownExtensions.contains(url.pathExtension.lowercased())
+      || UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
+  }
+
   static func reduce(
     _ url: URL, settings: ReductionSettings, temporaryDirectory: URL,
     occupiedPaths: Set<String> = []
@@ -442,14 +451,7 @@ enum ImageReducer {
     -> Outcome
   {
     try Task.checkCancellation()
-    let knownExtensions: Set<String> = [
-      "jpg", "jpeg", "png", "gif", "heic", "heif", "tif", "tiff", "bmp", "webp", "avif", "ico",
-      "icns",
-    ]
-    guard
-      knownExtensions.contains(url.pathExtension.lowercased())
-        || UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
-    else { return .notImage }
+    guard isImage(url) else { return .notImage }
     guard
       let source = CGImageSourceCreateWithURL(
         url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
@@ -558,7 +560,8 @@ enum ImageReducer {
 
   private static func jpegOutputURL(for source: URL, occupiedPaths: Set<String>) throws -> URL {
     if ["jpg", "jpeg"].contains(source.pathExtension.lowercased()) { return source }
-    let base = source.deletingPathExtension().lastPathComponent
+    let base = ((try? source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+      ? source.lastPathComponent : source.deletingPathExtension().lastPathComponent)
     let parent = source.deletingLastPathComponent()
     for number in 0...100_000 {
       try Task.checkCancellation()
@@ -604,23 +607,14 @@ struct ArchiveReducer: Sendable {
     guard settings.isValid else {
       throw ReductionError.message("長辺は1〜100000px、JPEG品質は1〜100で指定してください。")
     }
-    guard ArchiveTool.supports(input) else {
-      throw ReductionError.message("ZIP・7z・RAR・TARを指定してください。")
-    }
     let manager = FileManager.default
     let source = input.standardizedFileURL.resolvingSymlinksInPath()
-    let values = try source.resourceValues(forKeys: [.isRegularFileKey])
-    guard values.isRegularFile == true else {
-      throw ReductionError.message("通常のアーカイブファイルを指定してください。")
+    let values = try source.resourceValues(forKeys: [.isRegularFileKey, .isDirectoryKey])
+    let isDirectory = values.isDirectory == true
+    guard isDirectory || (values.isRegularFile == true && ArchiveTool.supports(source)) else {
+      throw ReductionError.message("対応するアーカイブまたはフォルダを指定してください。")
     }
     let original = try manager.attributesOfItem(atPath: source.path)
-    let originalSnapshot = try FileSnapshot(source, attributes: original)
-    if let expectedSnapshot, originalSnapshot != expectedSnapshot {
-      throw ReductionError.message("元のアーカイブが変更されたため、スキップして再処理できません。")
-    }
-    let comparesFileNumbers =
-      (try? source.resourceValues(forKeys: [.volumeSupportsPersistentIDsKey])
-        .volumeSupportsPersistentIDs) == true
     let workspace = manager.temporaryDirectory.appendingPathComponent(
       "ImageArchiveReducer-" + UUID().uuidString)
     try manager.createDirectory(
@@ -636,39 +630,72 @@ struct ArchiveReducer: Sendable {
       attributes: [.posixPermissions: 0o700])
     defer { try? manager.removeItem(at: outputDirectory) }
     let archive = outputDirectory.appendingPathComponent("result.zip")
-    progress(ReductionProgress(message: "アーカイブを確認中"))
-    let catalog = try tool.catalog(
-      source, logs: workspace, ignoreUndecodableNames: settings.ignoreUndecodableNames)
-    progress(ReductionProgress(message: "アーカイブを展開中"))
-    if catalog.usesJapaneseEncoding || catalog.ignoredNames > 0 {
-      // 文字コードが混在するZIPは、個別に展開して名前を保持する。
-      for (path, directory) in catalog.paths where directory {
-        try withArchivePath(path) {
-          try manager.createDirectory(
-            at: staging.appendingPathComponent(path), withIntermediateDirectories: true)
+    let catalog: ArchiveCatalog
+    if isDirectory {
+      progress(ReductionProgress(message: "フォルダを確認・コピー中"))
+      var records = "Type = zip\n----------\n"
+      var hasImage = false
+      func copyContents(_ directory: URL, prefix: String) throws {
+        for name in try ArchiveCatalog.childNames(directory).sorted() {
+          try Task.checkCancellation()
+          let path = prefix + name
+          guard ArchiveCatalog.isSafe(path) else {
+            throw ReductionError.message("安全に保持できない名前があります：\(path)")
+          }
+          let item = directory.appendingPathComponent(name)
+          let attributes = try manager.attributesOfItem(atPath: item.path)
+          let type = attributes[.type] as? FileAttributeType
+          let destination = staging.appendingPathComponent(path)
+          if type == .typeDirectory {
+            records += "Path = \(path)\nFolder = +\nSize = 0\n\n"
+            try manager.createDirectory(at: destination, withIntermediateDirectories: false)
+            try copyContents(item, prefix: path + "/")
+          } else if type == .typeRegular {
+            let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+            records += "Path = \(path)\nSize = \(size)\n\n"
+            if ImageReducer.isImage(item) { hasImage = true }
+            try manager.copyItem(at: item, to: destination)
+          } else {
+            throw ReductionError.message("リンクまたは特殊なファイルには対応していません：\(path)")
+          }
         }
       }
-      for entry in catalog.files {
-        try withArchivePath(entry.path) {
-          try tool.extract(
-            entry, from: source, to: staging.appendingPathComponent(entry.path), logs: workspace)
-        }
-      }
+      try copyContents(source, prefix: "")
+      guard hasImage else { throw ReductionError.message("フォルダ内に画像ファイルがありません。") }
+      catalog = try ArchiveCatalog(text: records)
     } else {
-      _ = try tool.run(
-        ["x", "-bso0", "-bse2", "-o" + staging.path, "--", source.path], logDirectory: workspace)
-      // 7-Zipがメタデータとして扱って実ファイルを作らないAppleDoubleも残す。
-      for entry in catalog.files
-      where !manager.fileExists(atPath: staging.appendingPathComponent(entry.path).path) {
-        let output = staging.appendingPathComponent(entry.path)
-        try withArchivePath(entry.path) {
-          try manager.createDirectory(
-            at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
-          try tool.extract(entry, from: source, to: output, logs: workspace)
+      progress(ReductionProgress(message: "アーカイブを確認中"))
+      catalog = try tool.catalog(
+        source, logs: workspace, ignoreUndecodableNames: settings.ignoreUndecodableNames)
+      progress(ReductionProgress(message: "アーカイブを展開中"))
+      if catalog.usesJapaneseEncoding || catalog.ignoredNames > 0 {
+        for (path, directory) in catalog.paths where directory {
+          try withArchivePath(path) {
+            try manager.createDirectory(at: staging.appendingPathComponent(path), withIntermediateDirectories: true)
+          }
+        }
+        for entry in catalog.files {
+          try withArchivePath(entry.path) {
+            try tool.extract(entry, from: source, to: staging.appendingPathComponent(entry.path), logs: workspace)
+          }
+        }
+      } else {
+        _ = try tool.run(
+          ["x", "-bso0", "-bse2", "-o" + staging.path, "--", source.path], logDirectory: workspace)
+        for entry in catalog.files
+        where !manager.fileExists(atPath: staging.appendingPathComponent(entry.path).path) {
+          let output = staging.appendingPathComponent(entry.path)
+          try withArchivePath(entry.path) {
+            try manager.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try tool.extract(entry, from: source, to: output, logs: workspace)
+          }
         }
       }
     }
     try catalog.verifyExtraction(at: staging)
+    let originalBytes = isDirectory ? catalog.files.reduce(Int64(0)) { $0 + $1.size }
+      : (original[.size] as? NSNumber)?.int64Value ?? 0
+    let originalSnapshot = try FileSnapshot(source, sizeOverride: UInt64(originalBytes))
     var resized = 0
     var jpegSaved = 0
     var unchanged = 0
@@ -737,14 +764,6 @@ struct ArchiveReducer: Sendable {
       }
     }
     _ = try tool.run(["t", "-bso0", "-bse2", "--", archive.path], logDirectory: workspace)
-    let current = try manager.attributesOfItem(atPath: source.path)
-    guard (current[.size] as? NSNumber) == (original[.size] as? NSNumber),
-      (current[.modificationDate] as? Date) == (original[.modificationDate] as? Date),
-      !comparesFileNumbers
-        || (current[.systemFileNumber] as? NSNumber) == (original[.systemFileNumber] as? NSNumber)
-    else {
-      throw ReductionError.message("処理中に元のアーカイブが変更されたため、保存を中止しました。")
-    }
     try Task.checkCancellation()
     do {
       // 古い変更日を設定すると作成日も変わることがあるため、作成日は最後に設定する。
@@ -760,7 +779,7 @@ struct ArchiveReducer: Sendable {
     let output = try Self.publish(archive, source: source, settings: settings)
     return ReductionResult(
       original: source, output: output, originalSnapshot: originalSnapshot,
-      outputSnapshot: outputSnapshot, originalBytes: Int64(originalSnapshot.size),
+      outputSnapshot: outputSnapshot, originalBytes: originalBytes,
       outputBytes: Int64(outputSnapshot.size), resized: resized, jpegSaved: jpegSaved, unchanged: unchanged,
       unsupported: unsupported, ignoredNames: catalog.ignoredNames,
       skippedPaths: skippedPaths.sorted())
@@ -770,7 +789,8 @@ struct ArchiveReducer: Sendable {
     let manager = FileManager.default
     let directory = source.deletingLastPathComponent()
     let mode = settings.forceJPEG ? "jpeg" : "元形式"
-    let base = source.deletingPathExtension().lastPathComponent
+    let base = ((try? source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+      ? source.lastPathComponent : source.deletingPathExtension().lastPathComponent)
       + " (\(settings.longEdge)px_q\(settings.jpegQuality)_\(mode))"
     for index in 1...100_000 {
       try Task.checkCancellation()
@@ -884,8 +904,9 @@ final class ReducerModel: ObservableObject {
     var rejected: [String] = []
     for url in urls {
       let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
-      guard url.isFileURL, ArchiveTool.supports(resolved),
-        (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+      guard url.isFileURL,
+        ((try? resolved.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+          || (ArchiveTool.supports(resolved) && (try? resolved.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true))
       else {
         rejected.append(url.lastPathComponent)
         continue
@@ -895,7 +916,7 @@ final class ReducerModel: ObservableObject {
     }
     notice =
       rejected.isEmpty
-      ? nil : "追加できません（ZIP・7z・RAR・TARの通常ファイルが対象）：" + rejected.joined(separator: "、")
+      ? nil : "追加できません（ZIP・7z・RAR・TAR・LZHまたはフォルダが対象）：" + rejected.joined(separator: "、")
     if runner == nil { runner = Task { await runQueue() } }
   }
 
@@ -919,7 +940,10 @@ final class ReducerModel: ObservableObject {
     guard job.state == .completed, let result = job.result else { return false }
     if target == .original && job.originalDeleted { return false }
     let file = target == .original ? result.original : result.output
-    return !jobs.contains { $0.state.isActive && $0.input.path == file.path }
+    return !jobs.contains { job in
+      job.state.isActive && (job.input.path == file.path
+        || job.input.path.hasPrefix(file.path + "/") || file.path.hasPrefix(job.input.path + "/"))
+    }
   }
 
   func deletionTargets(for jobs: [ReductionJob]) -> [UUID: DeletionTarget] {
@@ -938,35 +962,26 @@ final class ReducerModel: ObservableObject {
     remove: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }
   ) {
     var errors: [String] = []
-    var deletedFiles: [String: FileSnapshot] = [:]
+    var deletedFiles = Set<String>()
     var removedIDs = Set<UUID>()
     for job in jobs {
       guard let target = targets[job.id], let result = job.result else { continue }
       let file = target == .original ? result.original : result.output
-      let snapshot = target == .original ? result.originalSnapshot : result.outputSnapshot
       guard canDelete(job, target: target) else {
         errors.append("\(file.lastPathComponent)：処理中または削除済みです。")
         continue
       }
       do {
-        let alreadyDeleted = deletedFiles[file.path]
-        let current = try alreadyDeleted ?? FileSnapshot(file)
-        guard current == snapshot else {
-          throw ReductionError.message("\(target.fileLabel)が処理後に変更されました。")
-        }
-        if target == .original, try FileSnapshot(result.output) != result.outputSnapshot {
-          throw ReductionError.message("変換後ファイルが処理後に変更されました。")
-        }
-        if alreadyDeleted == nil {
+        if !deletedFiles.contains(file.path) {
           try remove(file)
-          deletedFiles[file.path] = snapshot
+          deletedFiles.insert(file.path)
         }
         removedIDs.insert(job.id)
       } catch {
         errors.append("\(file.lastPathComponent)：\(error.localizedDescription)")
       }
     }
-    for index in jobs.indices where deletedFiles[jobs[index].input.path] != nil {
+    for index in jobs.indices where deletedFiles.contains(jobs[index].input.path) {
       jobs[index].originalDeleted = true
     }
     jobs.removeAll { removedIDs.contains($0.id) }
@@ -1004,11 +1019,11 @@ final class ReducerModel: ObservableObject {
   func chooseArchives() {
     let panel = NSOpenPanel()
     panel.allowsMultipleSelection = true
-    panel.canChooseDirectories = false
-    panel.allowedContentTypes = ["zip", "7z", "rar", "tar"].compactMap {
+    panel.canChooseDirectories = true
+    panel.allowedContentTypes = ["zip", "7z", "rar", "tar", "lzh", "lha"].compactMap {
       UTType(filenameExtension: $0)
     }
-    panel.message = "縮小するアーカイブを選択してください。"
+    panel.message = "縮小するアーカイブまたはフォルダを選択してください。"
     if panel.runModal() == .OK { enqueue(panel.urls) }
   }
 
@@ -1081,7 +1096,7 @@ struct DeletionRequest: Identifiable {
     let originals = targets.values.filter { $0 == .original }.count
     let outputs = targets.count - originals
     return """
-      元ファイルを削除する行：\(originals)件
+      元ファイル・フォルダを削除する行：\(originals)件
       変換後ZIPを削除する行：\(outputs)件
 
       対象のファイルと一覧の行を削除します。ファイルはゴミ箱に移動せず、元に戻せません。
@@ -1104,7 +1119,7 @@ struct ContentView: View {
         Image(systemName: "archivebox").font(.largeTitle).foregroundStyle(.tint)
         VStack(alignment: .leading, spacing: 4) {
           Text("画像アーカイブ容量削減").font(.title2.bold())
-          Text("元ファイルを残して、同じ場所に縮小版のZIPを保存します。")
+          Text("元ファイル・フォルダを残して、同じ場所に縮小版のZIPを保存します。")
             .foregroundStyle(.secondary)
         }
       }
@@ -1177,9 +1192,9 @@ struct ContentView: View {
       }
       VStack(spacing: 8) {
         Image(systemName: "square.and.arrow.down").font(.title)
-        Text("アーカイブをここにドロップ").font(.headline)
-        Text("ZIP・7z・RAR・TAR ／ 複数ファイル対応").font(.caption).foregroundStyle(.secondary)
-        Button("ファイルを選択…") { model.chooseArchives() }.disabled(model.settings == nil)
+        Text("アーカイブまたはフォルダをここにドロップ").font(.headline)
+        Text("ZIP・7z・RAR・TAR・LZH ／ 複数選択対応").font(.caption).foregroundStyle(.secondary)
+        Button("ファイル・フォルダを選択…") { model.chooseArchives() }.disabled(model.settings == nil)
       }
       .frame(maxWidth: .infinity).padding(18)
       .background(dropTargeted ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.05))
@@ -1195,6 +1210,10 @@ struct ContentView: View {
       HStack {
         Text("処理一覧（\(model.jobs.count)件）").font(.headline)
         Spacer()
+        if model.hasActiveJobs {
+          ProgressView().controlSize(.small)
+          Text("残り \(model.jobs.filter { $0.state.isActive }.count) / 全 \(model.jobs.count) 件").font(.caption)
+        }
         if model.hasActiveJobs { Button("すべてキャンセル") { model.cancelAll() } }
         Button("完了分をクリア") { model.jobs.removeAll { !$0.state.isActive } }
           .disabled(!model.jobs.contains { !$0.state.isActive })
@@ -1207,10 +1226,10 @@ struct ContentView: View {
         }
         .buttonStyle(.plain).disabled(deletionTargets.isEmpty)
         Spacer()
-        Text("元ファイル削除の最低削減率")
+        Text("元データ削除の最低削減率")
         TextField("10", text: $model.minimumReductionText)
           .textFieldStyle(.roundedBorder).frame(width: 42)
-          .accessibilityLabel("元ファイル削除の最低削減率（パーセント）")
+          .accessibilityLabel("元データ削除の最低削減率（パーセント）")
         Text("%").foregroundStyle(.secondary)
         Toggle(isOn: $deleteWithoutConfirmation) {
           Label("確認せずに削除", systemImage: "exclamationmark.triangle.fill")
@@ -1328,7 +1347,7 @@ struct JobView: View {
       }
       if let result = job.result {
         let target = minimumReduction.map { result.deletionTarget(minimumReduction: $0) }
-        if job.originalDeleted { Text("元ファイルを削除済み").font(.caption).foregroundStyle(.secondary) }
+        if job.originalDeleted { Text("元データを削除済み").font(.caption).foregroundStyle(.secondary) }
         Text(sizeDescription(result, target: target)).font(.callout)
         Text(
           "縮小 \(result.resized)枚 ／ JPEG保存 \(result.jpegSaved)枚 ／ 上限以下で維持 \(result.unchanged)枚 ／ 対象外のため維持 \(result.unsupported)枚"

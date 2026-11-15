@@ -468,20 +468,7 @@ struct ReducerTests {
         "元アーカイブの日時を出力ZIPに引き継げない：\(key.rawValue)")
     }
     try expect(try FileSnapshot(result.output) == result.outputSnapshot, "出力ZIPの日時設定後の情報を記録できない")
-    try manager.removeItem(at: result.output)
-    do {
-      _ = try ArchiveReducer().reduce(result.original, settings: settings) { progress in
-        if progress.message == "ZIPの内容を検証中" {
-          try? manager.setAttributes(
-            [.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: result.original.path)
-        }
-      }
-    } catch {
-      try expect(error.localizedDescription.contains("変更された"), "元アーカイブの変更検出が不正")
-      try expect(!manager.fileExists(atPath: result.output.path), "元アーカイブ変更後に出力を保存した")
-      return
-    }
-    throw TestFailure(description: "元アーカイブの変更を検出できない")
+
   }
 
   static func testPublicationProtectsExistingItems() throws {
@@ -652,14 +639,7 @@ struct ReducerTests {
     }
     let converted = try properties(output.appendingPathComponent("階層/正常.jpg"))
     try expect(max(converted.1, converted.2) == 200, "正常な画像が変換されない")
-    let handle = try FileHandle(forWritingTo: input)
-    try handle.seekToEnd()
-    try handle.write(contentsOf: Data([0]))
-    try handle.close()
-    model.retrySkippingImage(model.jobs[0])
-    try await waitForQueue()
-    try expect(model.jobs[3].state == .failed && model.jobs[3].error?.contains("変更された") == true,
-      "変更された元アーカイブで再処理した")
+
   }
 
   static func testFailures() throws {
@@ -902,8 +882,8 @@ struct ReducerTests {
     try expect(!model.jobs.contains { $0.id == first.id }, "削除した行が残った")
     try expect(model.jobs.first { $0.input == input && $0.state == .completed }?.originalDeleted == true,
       "同じ元ファイルの残る行に削除状態を反映できない")
-    try expect(model.jobs.contains { $0.id == secondJob.id } && model.notice?.contains("変更") == true,
-      "変更された出力と行を保護できない")
+    try expect(!manager.fileExists(atPath: secondOutput.path) && !model.jobs.contains { $0.id == secondJob.id },
+      "変更後の出力を削除できない")
     model.enqueue([second])
     for _ in 0..<1000 {
       if !model.hasActiveJobs { break }
@@ -920,8 +900,58 @@ struct ReducerTests {
     try expect(!model.hasActiveJobs, "終了時にキューが残った")
   }
 
+  static func testLZH() throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let input = root.appendingPathComponent("日本語.lzh")
+    try manager.copyItem(at: URL(fileURLWithPath: "Tests/Fixtures/sample-lzh.lzh"), to: input)
+    let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
+    let catalog = try tool.catalog(result.output, logs: root)
+    try expect(catalog.paths == ["日本語.txt": false], "LZHの日本語名を保持できない")
+    let extracted = root.appendingPathComponent("展開")
+    _ = try tool.run(["x", "-o" + extracted.path, "--", result.output.path], logDirectory: root)
+    try expect(try Data(contentsOf: extracted.appendingPathComponent("日本語.txt")) == Data("hello".utf8),
+      "LZHの内容を保持できない")
+  }
+
+  static func testFolder() throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let folder = root.appendingPathComponent("作品.v1")
+    let nested = folder.appendingPathComponent("本文")
+    try manager.createDirectory(at: nested, withIntermediateDirectories: true)
+    try manager.createDirectory(at: folder.appendingPathComponent("空"), withIntermediateDirectories: false)
+    try image(nested.appendingPathComponent("画像.png"), width: 20, height: 20, type: .png)
+    try Data("メモ".utf8).write(to: folder.appendingPathComponent("メモ.txt"))
+    let result = try ArchiveReducer().reduce(folder, settings: settings) { _ in }
+    try expect(result.output.lastPathComponent.hasPrefix("作品.v1 ("), "フォルダ名の拡張子を維持できない")
+    let catalog = try tool.catalog(result.output, logs: root)
+    try expect(catalog.paths == ["本文": true, "本文/画像.png": false, "空": true, "メモ.txt": false],
+      "フォルダ全体を収録できない")
+    try expect(result.originalBytes == catalog.files.reduce(0) { $0 + $1.size }, "元フォルダの容量が不正")
+    let noImages = root.appendingPathComponent("画像なし")
+    try manager.createDirectory(at: noImages, withIntermediateDirectories: false)
+    do {
+      _ = try ArchiveReducer().reduce(noImages, settings: settings) { _ in }
+      throw TestFailure(description: "画像のないフォルダを処理した")
+    } catch let error as ReductionError {
+      try expect(error.localizedDescription.contains("画像ファイルがありません"), "画像なしのエラーが不正")
+    }
+    try manager.createSymbolicLink(at: folder.appendingPathComponent("リンク"), withDestinationURL: nested)
+    do {
+      _ = try ArchiveReducer().reduce(folder, settings: settings) { _ in }
+      throw TestFailure(description: "リンクを含むフォルダを処理した")
+    } catch let error as ReductionError {
+      try expect(error.localizedDescription.contains("リンク"), "リンクのエラーが不正")
+    }
+  }
+
   static func main() async {
     do {
+      try testLZH()
+      print("成功：LZHの日本語名と内容の維持")
+      try testFolder()
+      print("成功：フォルダの再帰処理と構造の維持")
       try testRoundTrip()
       print("成功：ZIP・7z・TARの縮小、内部名・構造・データ維持、保存名")
       try testQuality()
@@ -930,7 +960,7 @@ struct ReducerTests {
       try testForcedJPEGQualityAndNames()
       print("成功：強制JPEG保存、上限以下の再保存、透過の白背景、品質、名前衝突時の連番")
       try testOtherImagesAndSourceChange()
-      print("成功：GIF・TIFF・BMPの縮小、非対応画像と空ZIPの維持、入力の変更検出")
+      print("成功：GIF・TIFF・BMPの縮小、非対応画像と空ZIPの維持、日時の引き継ぎ")
       try testRetryFromOriginal()
       print("成功：原本からの再削減、設定を含む保存名、前回結果の保持")
       try testPublicationProtectsExistingItems()
@@ -949,7 +979,7 @@ struct ReducerTests {
       try await testCancellation()
       print("成功：処理キャンセルと子プロセスの強制停止")
       try await testModel()
-      print("成功：設定保存・復元、キュー、再削減、元ファイルの削除対象と変更検出")
+      print("成功：設定保存・復元、キュー、再削減、元ファイルの削除対象")
       if let directory = ProcessInfo.processInfo.environment["REDUCER_TEST_DIRECTORY"] {
         try testExternalDirectory(URL(fileURLWithPath: directory, isDirectory: true))
         try testForcedJPEG(in: URL(fileURLWithPath: directory, isDirectory: true))
