@@ -925,6 +925,20 @@ struct ReducerTests {
     try Data("メモ".utf8).write(to: folder.appendingPathComponent("メモ.txt"))
     let result = try ArchiveReducer().reduce(folder, settings: settings) { _ in }
     try expect(result.output.lastPathComponent.hasPrefix("作品.v1 ("), "フォルダ名の拡張子を維持できない")
+    for (before, after) in [(Int64(100), Int64(1)), (100, 100), (100, 101), (0, 100)] {
+      var candidate = ReductionResult(
+        original: result.original, output: result.output, originalIsDirectory: true,
+        originalSnapshot: result.originalSnapshot, outputSnapshot: result.outputSnapshot,
+        originalBytes: before, outputBytes: after, resized: 0, jpegSaved: 0,
+        unchanged: 0, unsupported: 0, ignoredNames: 0)
+      try expect(candidate.deletionTarget(minimumReduction: 100) == .original,
+        "フォルダの削除対象が元フォルダではない：\(before) → \(after)")
+      candidate.originalIsDirectory = false
+      if before == 0 || after >= before {
+        try expect(candidate.deletionTarget(minimumReduction: 10) == .output,
+          "アーカイブの削除対象が変わった")
+      }
+    }
     let catalog = try tool.catalog(result.output, logs: root)
     try expect(catalog.paths == ["本文": true, "本文/画像.png": false, "空": true, "メモ.txt": false],
       "フォルダ全体を収録できない")
@@ -946,11 +960,36 @@ struct ReducerTests {
     }
   }
 
+  @MainActor
+  static func testFolderDeletion() async throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let folder = root.appendingPathComponent("削除対象")
+    try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+    try image(folder.appendingPathComponent("画像.png"), width: 1, height: 1, type: .png)
+    let model = ReducerModel(defaults: MemoryDefaults())
+    model.enqueue([folder])
+    for _ in 0..<1000 {
+      if !model.hasActiveJobs { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    guard let job = model.jobs.first, let result = job.result else {
+      throw TestFailure(description: "フォルダ処理が完了しない")
+    }
+    model.minimumReductionText = "0"
+    let targets = model.deletionTargets(for: [job])
+    try expect(targets[job.id] == .original, "不正な最低削減率で元フォルダを選択できない")
+    model.deleteItems(targets)
+    try expect(!manager.fileExists(atPath: folder.path) && manager.fileExists(atPath: result.output.path),
+      "元フォルダだけを削除できない")
+  }
+
   static func main() async {
     do {
       try testLZH()
       print("成功：LZHの日本語名と内容の維持")
       try testFolder()
+      try await testFolderDeletion()
       print("成功：フォルダの再帰処理と構造の維持")
       try testRoundTrip()
       print("成功：ZIP・7z・TARの縮小、内部名・構造・データ維持、保存名")

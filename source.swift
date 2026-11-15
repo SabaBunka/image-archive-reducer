@@ -40,6 +40,7 @@ struct FileSnapshot: Equatable, Sendable {
 struct ReductionResult: Sendable {
   let original: URL
   let output: URL
+  var originalIsDirectory = false
   let originalSnapshot: FileSnapshot
   let outputSnapshot: FileSnapshot
   let originalBytes: Int64
@@ -52,6 +53,7 @@ struct ReductionResult: Sendable {
   var skippedPaths: [String] = []
 
   func deletionTarget(minimumReduction: Int) -> DeletionTarget {
+    if originalIsDirectory { return .original }
     guard originalBytes > 0 else { return .output }
     // 必要な削減量をバイト単位で切り上げ、整数の桁あふれと表示の丸めを避ける。
     let percent = Int64(minimumReduction)
@@ -778,7 +780,7 @@ struct ArchiveReducer: Sendable {
     try Task.checkCancellation()
     let output = try Self.publish(archive, source: source, settings: settings)
     return ReductionResult(
-      original: source, output: output, originalSnapshot: originalSnapshot,
+      original: source, output: output, originalIsDirectory: isDirectory, originalSnapshot: originalSnapshot,
       outputSnapshot: outputSnapshot, originalBytes: originalBytes,
       outputBytes: Int64(outputSnapshot.size), resized: resized, jpegSaved: jpegSaved, unchanged: unchanged,
       unsupported: unsupported, ignoredNames: catalog.ignoredNames,
@@ -947,11 +949,11 @@ final class ReducerModel: ObservableObject {
   }
 
   func deletionTargets(for jobs: [ReductionJob]) -> [UUID: DeletionTarget] {
-    guard let minimumReduction else { return [:] }
     var targets: [UUID: DeletionTarget] = [:]
     for job in jobs {
       guard let result = job.result else { continue }
-      let target = result.deletionTarget(minimumReduction: minimumReduction)
+      guard result.originalIsDirectory || minimumReduction != nil else { continue }
+      let target = result.deletionTarget(minimumReduction: minimumReduction ?? 1)
       if canDelete(job, target: target) { targets[job.id] = target }
     }
     return targets
@@ -1346,7 +1348,8 @@ struct JobView: View {
           .font(.caption).foregroundStyle(.secondary)
       }
       if let result = job.result {
-        let target = minimumReduction.map { result.deletionTarget(minimumReduction: $0) }
+        let target: DeletionTarget? = result.originalIsDirectory
+          ? .original : minimumReduction.map { result.deletionTarget(minimumReduction: $0) }
         if job.originalDeleted { Text("元データを削除済み").font(.caption).foregroundStyle(.secondary) }
         Text(sizeDescription(result, target: target)).font(.callout)
         Text(
