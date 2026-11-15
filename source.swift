@@ -94,6 +94,88 @@ struct ImageProcessingError: LocalizedError {
   var errorDescription: String? { "\(reason)\nアーカイブ内のパス：\(path)" }
 }
 
+enum NameEncoding: String, CaseIterable, Sendable, Identifiable {
+  case utf8, cp932, shiftJIS, eucJP, macJapanese, latin1
+  var id: String { rawValue }
+  var label: String {
+    switch self {
+    case .utf8: return "UTF-8"
+    case .cp932: return "日本語（Windows、CP932）"
+    case .shiftJIS: return "日本語（Shift JIS）"
+    case .eucJP: return "日本語（EUC-JP）"
+    case .macJapanese: return "日本語（Mac OS）"
+    case .latin1: return "欧米（ISO Latin 1）"
+    }
+  }
+  var encoding: String.Encoding {
+    switch self {
+    case .utf8: return .utf8
+    case .cp932: return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+      CFStringEncoding(CFStringEncodings.dosJapanese.rawValue)))
+    case .shiftJIS: return .shiftJIS
+    case .eucJP: return .japaneseEUC
+    case .macJapanese: return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+      CFStringEncoding(CFStringEncodings.macJapanese.rawValue)))
+    case .latin1: return .isoLatin1
+    }
+  }
+}
+
+struct NameEncodingError: LocalizedError, Sendable {
+  let names: [Data]
+  var errorDescription: String? { "アーカイブ内のファイル名の文字コードを判別できません。" }
+  func preview(_ encoding: NameEncoding) -> String? {
+    let decoded = names.compactMap { String(data: $0, encoding: encoding.encoding) }
+    guard decoded.count == names.count else { return nil }
+    let examples = decoded.filter { !$0.unicodeScalars.allSatisfy { $0.isASCII } }
+    return (examples.isEmpty ? decoded : examples).prefix(3).joined(separator: " ／ ")
+  }
+}
+
+// レベル0のLZH名を、7-Zipが区切りを正規化する前のバイト列で取得する。
+struct LZHNames {
+  struct Item { let name: Data; let size: UInt32 }
+  static func read(_ url: URL) throws -> [Item]? {
+    let handle = try FileHandle(forReadingFrom: url)
+    defer { try? handle.close() }
+    let fileSize = try handle.seekToEnd()
+    var offset: UInt64 = 0
+    var names: [Item] = []
+    var nameBytes = 0
+    while offset < fileSize {
+      try Task.checkCancellation()
+      try handle.seek(toOffset: offset)
+      guard let head = try handle.read(upToCount: 22), !head.isEmpty else { break }
+      if head[0] == 0 {
+        if head.count == 22, head[2] == 0x2D, head[20] > 0 { return nil }
+        break
+      }
+      guard head.count == 22 else { throw ReductionError.message("LZHのヘッダーが途中で終わっています。") }
+      guard head[20] == 0 else { return nil }
+      let headerSize = Int(head[0]) + 2
+      let nameLength = Int(head[21])
+      guard headerSize >= 24 + nameLength, offset + UInt64(headerSize) <= fileSize else {
+        throw ReductionError.message("LZHのヘッダーを読み取れません。")
+      }
+      guard let name = try handle.read(upToCount: nameLength), name.count == nameLength else {
+        throw ReductionError.message("LZHのファイル名を読み取れません。")
+      }
+      let packed = UInt32(head[7]) | UInt32(head[8]) << 8 | UInt32(head[9]) << 16 | UInt32(head[10]) << 24
+      let size = UInt32(head[11]) | UInt32(head[12]) << 8 | UInt32(head[13]) << 16 | UInt32(head[14]) << 24
+      let next = offset + UInt64(headerSize) + UInt64(packed)
+      guard next <= fileSize else { throw ReductionError.message("LZHのデータが途中で終わっています。") }
+      nameBytes += name.count
+      guard nameBytes <= 32 * 1024 * 1024 else {
+        throw ReductionError.message("LZHのファイル名一覧が大きすぎます。")
+      }
+      names.append(Item(name: name, size: size))
+      guard names.count <= 1_000_000 else { throw ReductionError.message("LZHの項目数が上限を超えました。") }
+      offset = next
+    }
+    return names
+  }
+}
+
 // アーカイブ処理は画面から独立させ、子プロセスと一時領域を処理単位で所有する。
 struct ArchiveTool: Sendable {
   let executable: URL
@@ -205,10 +287,13 @@ struct ArchiveTool: Sendable {
     }
   }
 
-  func catalog(_ archive: URL, logs: URL, ignoreUndecodableNames: Bool = false) throws -> ArchiveCatalog {
+  func catalog(_ archive: URL, logs: URL, ignoreUndecodableNames: Bool = false,
+    nameEncoding: NameEncoding? = nil) throws -> ArchiveCatalog {
     let text = try run(
       ["l", "-slt", "--", archive.path], logDirectory: logs, maximumBytes: 32 * 1024 * 1024)
-    return try ArchiveCatalog(text: text, ignoreUndecodableNames: ignoreUndecodableNames)
+    let rawNames = text.contains("\nType = Lzh\n") ? try LZHNames.read(archive) : nil
+    return try ArchiveCatalog(text: text, ignoreUndecodableNames: ignoreUndecodableNames,
+      rawNames: rawNames, nameEncoding: nameEncoding)
   }
 
   func extract(_ entry: ArchiveCatalog.Entry, from archive: URL, to output: URL, logs: URL) throws {
@@ -251,7 +336,8 @@ struct ArchiveCatalog {
     return result
   }
 
-  init(text: String, ignoreUndecodableNames: Bool = false) throws {
+  init(text: String, ignoreUndecodableNames: Bool = false,
+    rawNames: [LZHNames.Item]? = nil, nameEncoding: NameEncoding? = nil) throws {
     guard let separator = text.range(of: "----------\n") else {
       throw ReductionError.message("アーカイブの一覧を読み取れません。")
     }
@@ -272,6 +358,8 @@ struct ArchiveCatalog {
     var entries: [Entry] = []
     var japanese = false
     var ignored = 0
+    var rawIndex = 0
+    var selectionPaths = Set<String>()
     var explicitPaths = Set<String>()
     var allPaths: [String: (path: String, directory: Bool)] = [:]
     for record in text[separator.upperBound...].components(separatedBy: "\n\n") {
@@ -296,6 +384,21 @@ struct ArchiveCatalog {
         throw ReductionError.message("分割アーカイブには対応していません。\nアーカイブ内のパス：\(archivePath)")
       }
       var path = archivePath
+      if let rawNames {
+        guard rawIndex < rawNames.count else { throw ReductionError.message("LZHの項目数が一致しません。") }
+        let raw = rawNames[rawIndex]
+        rawIndex += 1
+        guard fields["Size"].flatMap(UInt32.init) == raw.size,
+          selectionPaths.insert(archivePath).inserted else {
+          throw ReductionError.message("LZHの項目を安全に区別できません。")
+        }
+        let encodings: [NameEncoding] = nameEncoding.map { [$0] } ?? [.utf8, .cp932]
+        guard let decoded = encodings.lazy.compactMap({ String(data: raw.name, encoding: $0.encoding) }).first else {
+          throw NameEncodingError(names: rawNames.map(\.name))
+        }
+        path = decoded.replacingOccurrences(of: "\\", with: "/")
+        japanese = true
+      }
       let attributes = fields["Attributes"] ?? ""
       let directory = fields["Folder"] == "+" || attributes.hasPrefix("D") || path.hasSuffix("/")
       if !(fields["Symbolic Link"] ?? "").isEmpty || !(fields["Hard Link"] ?? "").isEmpty
@@ -308,17 +411,20 @@ struct ArchiveCatalog {
       {
         throw ReductionError.message("特殊なファイルを含むアーカイブには対応していません。\nアーカイブ内のパス：\(path)")
       }
-      if isZIP || isLZH {
+      if isZIP || (isLZH && rawNames == nil) {
         let flags = (fields["Characteristics"] ?? "").split(separator: " ")
         if (isLZH || (!flags.contains("UTF8") && !flags.contains("up")))
           && path.unicodeScalars.contains(where: { (0xEF80...0xEFFF).contains($0.value) })
         {
-          guard let decoded = Self.decodeJapanesePath(path) else {
-            if isZIP && ignoreUndecodableNames {
+          let bytes = Self.originalNameBytes(path)
+          let decoded = nameEncoding.flatMap { String(data: bytes, encoding: $0.encoding) }
+            ?? (nameEncoding == nil ? Self.decodeJapanesePath(path) : nil)
+          guard let decoded else {
+            if isZIP && ignoreUndecodableNames && nameEncoding == nil {
               ignored += 1
               continue
             }
-            throw ReductionError.message("アーカイブ内のファイル名の文字コードを判別できません。")
+            throw NameEncodingError(names: [bytes])
           }
           path = decoded
           japanese = true
@@ -349,6 +455,9 @@ struct ArchiveCatalog {
       entries.append(
         Entry(path: path, archivePath: archivePath, size: size, isDirectory: directory))
     }
+    if let rawNames, rawIndex != rawNames.count {
+      throw ReductionError.message("LZHの項目数が一致しません。")
+    }
     self.entries = entries
     self.usesJapaneseEncoding = japanese
     self.isLZH = isLZH
@@ -363,7 +472,7 @@ struct ArchiveCatalog {
       }
   }
 
-  private static func decodeJapanesePath(_ path: String) -> String? {
+  private static func originalNameBytes(_ path: String) -> Data {
     var bytes = Data()
     for scalar in path.unicodeScalars {
       if (0xEF80...0xEFFF).contains(scalar.value) {
@@ -372,6 +481,11 @@ struct ArchiveCatalog {
         bytes.append(contentsOf: String(scalar).utf8)
       }
     }
+    return bytes
+  }
+
+  private static func decodeJapanesePath(_ path: String) -> String? {
+    let bytes = originalNameBytes(path)
     let encoding = String.Encoding(
       rawValue: CFStringConvertEncodingToNSStringEncoding(
         CFStringEncoding(CFStringEncodings.dosJapanese.rawValue)))
@@ -608,7 +722,7 @@ struct ArchiveReducer: Sendable {
 
   func reduce(
     _ input: URL, settings: ReductionSettings, skippedPaths: Set<String> = [],
-    expectedSnapshot: FileSnapshot? = nil, progress: @Sendable (ReductionProgress) -> Void
+    expectedSnapshot: FileSnapshot? = nil, nameEncoding: NameEncoding? = nil, progress: @Sendable (ReductionProgress) -> Void
   ) throws -> ReductionResult {
     guard settings.isValid else {
       throw ReductionError.message("長辺は1〜100000px、JPEG品質は1〜100で指定してください。")
@@ -672,7 +786,8 @@ struct ArchiveReducer: Sendable {
     } else {
       progress(ReductionProgress(message: "アーカイブを確認中"))
       catalog = try tool.catalog(
-        source, logs: workspace, ignoreUndecodableNames: settings.ignoreUndecodableNames)
+        source, logs: workspace, ignoreUndecodableNames: settings.ignoreUndecodableNames,
+        nameEncoding: nameEncoding)
       progress(ReductionProgress(message: "アーカイブを展開中"))
       if catalog.usesJapaneseEncoding || catalog.ignoredNames > 0 {
         for (path, directory) in catalog.paths where directory {
@@ -830,12 +945,14 @@ struct ReductionJob: Identifiable {
   let settings: ReductionSettings
   var skippedPaths: Set<String> = []
   var expectedSnapshot: FileSnapshot?
+  var nameEncoding: NameEncoding?
   var state = JobState.queued
   var progress = ReductionProgress(message: "待機中")
   var result: ReductionResult?
   var originalDeleted = false
   var error: String?
   var imageError: ImageProcessingError?
+  var nameEncodingError: NameEncodingError?
 }
 
 @MainActor
@@ -943,7 +1060,15 @@ final class ReducerModel: ObservableObject {
     var paths = job.skippedPaths
     paths.insert(failure.path)
     jobs.append(ReductionJob(input: job.input, settings: job.settings,
-      skippedPaths: paths, expectedSnapshot: failure.originalSnapshot))
+      skippedPaths: paths, expectedSnapshot: failure.originalSnapshot, nameEncoding: job.nameEncoding))
+    if runner == nil { runner = Task { await runQueue() } }
+  }
+
+  func retryWithEncoding(_ job: ReductionJob, encoding: NameEncoding) {
+    guard job.state == .failed, job.nameEncodingError != nil, !job.originalDeleted,
+      !jobs.contains(where: { $0.input == job.input && $0.state.isActive }) else { return }
+    jobs.append(ReductionJob(input: job.input, settings: job.settings,
+      skippedPaths: job.skippedPaths, nameEncoding: encoding))
     if runner == nil { runner = Task { await runQueue() } }
   }
 
@@ -1067,7 +1192,8 @@ final class ReducerModel: ObservableObject {
       jobs[index].state = .running
       let task = Task.detached(priority: .userInitiated) {
         try ArchiveReducer().reduce(job.input, settings: job.settings,
-          skippedPaths: job.skippedPaths, expectedSnapshot: job.expectedSnapshot) { progress in
+          skippedPaths: job.skippedPaths, expectedSnapshot: job.expectedSnapshot,
+          nameEncoding: job.nameEncoding) { progress in
           Task { @MainActor in
             guard let index = self.jobs.firstIndex(where: { $0.id == job.id }),
               self.jobs[index].state == .running
@@ -1090,6 +1216,7 @@ final class ReducerModel: ObservableObject {
           jobs[index].state = cancelled ? .cancelled : .failed
           jobs[index].error = cancelled ? nil : error.localizedDescription
           jobs[index].imageError = error as? ImageProcessingError
+          jobs[index].nameEncodingError = error as? NameEncodingError
           jobs[index].progress = ReductionProgress(message: cancelled ? "キャンセル済み" : "失敗")
         }
       }
@@ -1262,6 +1389,7 @@ struct ContentView: View {
               cancel: { model.cancel(job.id) }, retry: { model.retry(job) },
               canRetrySkippingImage: !model.jobs.contains { $0.input == job.input && $0.state.isActive },
               retrySkippingImage: { model.retrySkippingImage(job) },
+              retryWithEncoding: { model.retryWithEncoding(job, encoding: $0) },
               deleteItem: {
                 if let target = deletionTargets[job.id] {
                   requestDeletion([job.id: target])
@@ -1331,6 +1459,7 @@ struct JobView: View {
   let retry: () -> Void
   let canRetrySkippingImage: Bool
   let retrySkippingImage: () -> Void
+  let retryWithEncoding: (NameEncoding) -> Void
   let deleteItem: () -> Void
 
   var body: some View {
@@ -1353,6 +1482,17 @@ struct JobView: View {
         }
       }
       if let error = job.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+      if let failure = job.nameEncodingError, !job.originalDeleted {
+        Menu("文字コードを選んで再処理") {
+          ForEach(NameEncoding.allCases) { encoding in
+            if let preview = failure.preview(encoding) {
+              Button("\(encoding.label)：\(preview)") { retryWithEncoding(encoding) }
+            }
+          }
+        }.disabled(!canRetrySkippingImage)
+        Text("表示された名前を確認して選択してください。変換できない候補は表示しません。")
+          .font(.caption).foregroundStyle(.secondary)
+      }
       if job.imageError != nil && !job.originalDeleted {
         Button("この画像を変換せず再処理", action: retrySkippingImage)
           .disabled(!canRetrySkippingImage)

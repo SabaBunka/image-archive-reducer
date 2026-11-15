@@ -198,7 +198,7 @@ struct ReducerTests {
     do {
       _ = try ArchiveReducer().reduce(input, settings: strict) { _ in }
       throw ReductionError.message("判別不能な項目を拒否しなかった")
-    } catch let error as ReductionError {
+    } catch let error as NameEncodingError {
       try expect(error.localizedDescription.contains("文字コードを判別できません"), "想定外のエラー")
     }
   }
@@ -900,9 +900,79 @@ struct ReducerTests {
     try expect(!model.hasActiveJobs, "終了時にキューが残った")
   }
 
+  static func rawLZH(_ url: URL, names: [Data]) throws {
+    func append<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+      var little = value.littleEndian
+      withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }
+    }
+    let payload = Data("hello".utf8)
+    var crc: UInt16 = 0
+    for byte in payload {
+      crc ^= UInt16(byte)
+      for _ in 0..<8 { crc = (crc >> 1) ^ (crc & 1 == 0 ? 0 : 0xA001) }
+    }
+    var archive = Data()
+    for name in names {
+      var header = Data("-lh0-".utf8)
+      append(UInt32(payload.count), to: &header)
+      append(UInt32(payload.count), to: &header)
+      append(UInt32(0), to: &header)
+      header.append(contentsOf: [0x20, 0, UInt8(name.count)])
+      header.append(name)
+      append(crc, to: &header)
+      archive.append(UInt8(header.count))
+      archive.append(UInt8(truncatingIfNeeded: header.reduce(0) { $0 + Int($1) }))
+      archive.append(header)
+      archive.append(payload)
+    }
+    archive.append(0)
+    try archive.write(to: url)
+  }
+
+  @MainActor
+  static func testEncodingRetry() async throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let input = root.appendingPathComponent("文字コード.lzh")
+    try rawLZH(input, names: [Data([0xE9, 0x2E, 0x74, 0x78, 0x74])])
+    let later = root.appendingPathComponent("後続.lzh")
+    try rawLZH(later, names: [Data("later.txt".utf8)])
+    let model = ReducerModel(defaults: MemoryDefaults())
+    model.enqueue([input, later])
+    func wait() async throws {
+      for _ in 0..<1000 {
+        if !model.hasActiveJobs { return }
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      throw TestFailure(description: "文字コード再処理が終了しない")
+    }
+    try await wait()
+    guard let failed = model.jobs.first, let error = failed.nameEncodingError else {
+      throw TestFailure(description: "文字コードエラーが表示されない")
+    }
+    try expect(model.jobs.count == 2 && model.jobs[1].state == .completed, "文字コードエラー後の処理が続かない")
+    try expect(error.preview(.cp932) == nil && error.preview(.latin1)?.contains("é.txt") == true,
+      "文字コードの候補表示が不正")
+    model.retryWithEncoding(failed, encoding: .latin1)
+    try await wait()
+    guard let result = model.jobs.last?.result else {
+      throw TestFailure(description: "文字コードを選んだ再処理が失敗した")
+    }
+    try expect(try tool.catalog(result.output, logs: root).files.map(\.path) == ["é.txt"],
+      "選択した文字コードが出力に反映されない")
+  }
+
   static func testLZH() throws {
     let root = try root()
     defer { try? manager.removeItem(at: root) }
+    let cp932 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+      CFStringEncoding(CFStringEncodings.dosJapanese.rawValue)))
+    let escaped = root.appendingPathComponent("区切り.lzh")
+    let names = ["十/表.txt", "十/別.txt"]
+    try rawLZH(escaped, names: names.map { $0.data(using: cp932)! })
+    let escapedResult = try ArchiveReducer().reduce(escaped, settings: settings) { _ in }
+    try expect(Set(try tool.catalog(escapedResult.output, logs: root).files.map(\.path)) == Set(names),
+      "CP932の区切りと重なる文字を保持できない")
     let input = root.appendingPathComponent("日本語.lzh")
     try manager.copyItem(at: URL(fileURLWithPath: "Tests/Fixtures/sample-lzh.lzh"), to: input)
     let result = try ArchiveReducer().reduce(input, settings: settings) { _ in }
@@ -1022,6 +1092,7 @@ struct ReducerTests {
 
   static func main() async {
     do {
+      try await testEncodingRetry()
       try testLZH()
       try await testLZHDeletionSetting()
       print("成功：LZHの日本語名と内容の維持")
