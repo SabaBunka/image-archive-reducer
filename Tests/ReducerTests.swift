@@ -961,6 +961,42 @@ struct ReducerTests {
   }
 
   @MainActor
+  static func testLZHDeletionSetting() async throws {
+    let root = try root()
+    defer { try? manager.removeItem(at: root) }
+    let input = root.appendingPathComponent("日本語.LHA")
+    try manager.copyItem(at: URL(fileURLWithPath: "Tests/Fixtures/sample-lzh.lzh"), to: input)
+    let defaults = MemoryDefaults()
+    let model = ReducerModel(defaults: defaults)
+    try expect(model.preferOriginalLZH, "LZH削除設定の初期値がオンではない")
+    model.enqueue([input])
+    for _ in 0..<1000 {
+      if !model.hasActiveJobs { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    guard let job = model.jobs.first, let result = job.result else {
+      throw TestFailure(description: "LZHの処理が完了しない")
+    }
+    try expect(result.originalIsLZH, "LZHの形式が記録されない")
+    try expect(result.outputBytes > result.originalBytes, "容量が増えるLZHを検証できない")
+    try expect(model.deletionTargets(for: [job])[job.id] == .original,
+      "LZHの削除対象が元ファイルではない")
+    model.preferOriginalLZH = false
+    try expect(!ReducerModel(defaults: defaults).preferOriginalLZH, "LZH削除設定のオフを復元できない")
+    try expect(model.deletionTargets(for: [job])[job.id] == .output,
+      "設定オフ時に削減率が反映されない")
+    model.minimumReductionText = "0"
+    try expect(model.deletionTargets(for: [job]).isEmpty, "設定オフで不正な削減率を受け入れた")
+    model.preferOriginalLZH = true
+    try expect(ReducerModel(defaults: defaults).preferOriginalLZH, "LZH削除設定のオンを復元できない")
+    let targets = model.deletionTargets(for: [job])
+    try expect(targets[job.id] == .original, "不正な削減率でもLZHを選択できない")
+    model.deleteItems(targets)
+    try expect(!manager.fileExists(atPath: input.path) && manager.fileExists(atPath: result.output.path),
+      "LZHだけを削除できない")
+  }
+
+  @MainActor
   static func testFolderDeletion() async throws {
     let root = try root()
     defer { try? manager.removeItem(at: root) }
@@ -987,6 +1023,7 @@ struct ReducerTests {
   static func main() async {
     do {
       try testLZH()
+      try await testLZHDeletionSetting()
       print("成功：LZHの日本語名と内容の維持")
       try testFolder()
       try await testFolderDeletion()

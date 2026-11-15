@@ -41,6 +41,7 @@ struct ReductionResult: Sendable {
   let original: URL
   let output: URL
   var originalIsDirectory = false
+  var originalIsLZH = false
   let originalSnapshot: FileSnapshot
   let outputSnapshot: FileSnapshot
   let originalBytes: Int64
@@ -52,8 +53,9 @@ struct ReductionResult: Sendable {
   let ignoredNames: Int
   var skippedPaths: [String] = []
 
-  func deletionTarget(minimumReduction: Int) -> DeletionTarget {
-    if originalIsDirectory { return .original }
+  func deletionTarget(minimumReduction: Int?, preferOriginalLZH: Bool = false) -> DeletionTarget? {
+    if originalIsDirectory || (originalIsLZH && preferOriginalLZH) { return .original }
+    guard let minimumReduction else { return nil }
     guard originalBytes > 0 else { return .output }
     // 必要な削減量をバイト単位で切り上げ、整数の桁あふれと表示の丸めを避ける。
     let percent = Int64(minimumReduction)
@@ -231,6 +233,7 @@ struct ArchiveCatalog {
   }
   let entries: [Entry]
   let usesJapaneseEncoding: Bool
+  let isLZH: Bool
   let ignoredNames: Int
   var files: [Entry] { entries.filter { !$0.isDirectory } }
 
@@ -348,6 +351,7 @@ struct ArchiveCatalog {
     }
     self.entries = entries
     self.usesJapaneseEncoding = japanese
+    self.isLZH = isLZH
     self.ignoredNames = ignored
   }
 
@@ -780,7 +784,7 @@ struct ArchiveReducer: Sendable {
     try Task.checkCancellation()
     let output = try Self.publish(archive, source: source, settings: settings)
     return ReductionResult(
-      original: source, output: output, originalIsDirectory: isDirectory, originalSnapshot: originalSnapshot,
+      original: source, output: output, originalIsDirectory: isDirectory, originalIsLZH: catalog.isLZH, originalSnapshot: originalSnapshot,
       outputSnapshot: outputSnapshot, originalBytes: originalBytes,
       outputBytes: Int64(outputSnapshot.size), resized: resized, jpegSaved: jpegSaved, unchanged: unchanged,
       unsupported: unsupported, ignoredNames: catalog.ignoredNames,
@@ -855,6 +859,9 @@ final class ReducerModel: ObservableObject {
       if let minimumReduction { defaults.set(minimumReduction, forKey: "minimumReduction") }
     }
   }
+  @Published var preferOriginalLZH: Bool {
+    didSet { defaults.set(preferOriginalLZH, forKey: "preferOriginalLZH") }
+  }
   @Published var forceJPEG: Bool {
     didSet { defaults.set(forceJPEG, forKey: "forceJPEG") }
   }
@@ -875,6 +882,8 @@ final class ReducerModel: ObservableObject {
     longEdgeText = String((1...100_000).contains(edge) ? edge : 2000)
     qualityText = String((1...100).contains(quality) ? quality : 85)
     minimumReductionText = String((1...100).contains(minimumReduction) ? minimumReduction : 10)
+    preferOriginalLZH = defaults.object(forKey: "preferOriginalLZH") == nil
+      ? true : defaults.bool(forKey: "preferOriginalLZH")
     forceJPEG =
       defaults.object(forKey: "forceJPEG") == nil ? true : defaults.bool(forKey: "forceJPEG")
     ignoreUndecodableNames = defaults.object(forKey: "ignoreUndecodableNames") == nil
@@ -952,8 +961,8 @@ final class ReducerModel: ObservableObject {
     var targets: [UUID: DeletionTarget] = [:]
     for job in jobs {
       guard let result = job.result else { continue }
-      guard result.originalIsDirectory || minimumReduction != nil else { continue }
-      let target = result.deletionTarget(minimumReduction: minimumReduction ?? 1)
+      guard let target = result.deletionTarget(
+        minimumReduction: minimumReduction, preferOriginalLZH: preferOriginalLZH) else { continue }
       if canDelete(job, target: target) { targets[job.id] = target }
     }
     return targets
@@ -1237,6 +1246,8 @@ struct ContentView: View {
           Label("確認せずに削除", systemImage: "exclamationmark.triangle.fill")
         }.toggleStyle(.checkbox)
       }
+      Toggle("LZHは削減率にかかわらず元ファイルを削除対象にする", isOn: $model.preferOriginalLZH)
+        .toggleStyle(.checkbox)
       if minimumReduction == nil {
         Text("最低削減率は1〜100%の整数で指定してください。")
           .font(.caption).foregroundStyle(.red)
@@ -1246,7 +1257,7 @@ struct ContentView: View {
           ForEach(model.jobs) { job in
             JobView(
               job: job, canRetry: model.settings != nil && !job.originalDeleted,
-              minimumReduction: minimumReduction, canDelete: deletionTargets[job.id] != nil,
+              minimumReduction: minimumReduction, preferOriginalLZH: model.preferOriginalLZH, canDelete: deletionTargets[job.id] != nil,
               deleteWithoutConfirmation: deleteWithoutConfirmation,
               cancel: { model.cancel(job.id) }, retry: { model.retry(job) },
               canRetrySkippingImage: !model.jobs.contains { $0.input == job.input && $0.state.isActive },
@@ -1313,6 +1324,7 @@ struct JobView: View {
   let job: ReductionJob
   let canRetry: Bool
   let minimumReduction: Int?
+  let preferOriginalLZH: Bool
   let canDelete: Bool
   let deleteWithoutConfirmation: Bool
   let cancel: () -> Void
@@ -1348,8 +1360,8 @@ struct JobView: View {
           .font(.caption).foregroundStyle(.secondary)
       }
       if let result = job.result {
-        let target: DeletionTarget? = result.originalIsDirectory
-          ? .original : minimumReduction.map { result.deletionTarget(minimumReduction: $0) }
+        let target = result.deletionTarget(
+          minimumReduction: minimumReduction, preferOriginalLZH: preferOriginalLZH)
         if job.originalDeleted { Text("元データを削除済み").font(.caption).foregroundStyle(.secondary) }
         Text(sizeDescription(result, target: target)).font(.callout)
         Text(
